@@ -5,6 +5,7 @@ import base64
 import importlib
 import json
 import sys
+import time
 import types
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -24,7 +25,10 @@ config.SAFETY_SCORE = False
 config.PROXY_URL = None
 config.SSL_CERT_FILE = None
 config.VERTEX_BASE_URL = None
-state = types.SimpleNamespace(get_setting=lambda key, default=None: settings.get(key, default))
+state = types.SimpleNamespace(
+    get_setting=lambda key, default=None: settings.get(key, default),
+    get_effective_settings=lambda _: settings,
+)
 runtime = types.ModuleType("runtime_state")
 runtime.app_state = state
 with patch.dict(sys.modules, {"config": config, "runtime_state": runtime, "resumable": r}), \
@@ -87,7 +91,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         self.patches = [
             patch.object(api, "is_gemini_response_valid", return_value=True),
             patch.object(api, "convert_to_openai_format", return_value={"choices": [{"message": {"content": "本地回复"}}]}),
-            patch.object(api, "_record_usage"), patch.object(api, "stats", Mock()),
+            patch.object(api, "stats", Mock()),
             patch("builtins.print"),
         ]
         for item in self.patches:
@@ -281,7 +285,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
             yield 'data: {"choices":[{"delta":{"content":"部分回复"}}]}\n\n'
             raise UpstreamFailure(503)
 
-        self.cookie.execute_once = AsyncMock(side_effect=lambda *_: StreamingResponse(body()))
+        self.cookie.execute_once = AsyncMock(side_effect=lambda *_, **__: StreamingResponse(body()))
         with patch.dict(settings, {"cross_channel_fallback": True}):
             response = await self.complete()
             output = "".join([chunk async for chunk in response.body_iterator])
@@ -354,7 +358,8 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
                     'data: {"choices":[{"delta":{"content":"本地模拟正文"}}]}\n\n',
                 ]
                 with patch.object(self.express, "build_key_call_spec", return_value=spec), \
-                     patch.object(api, "time", types.SimpleNamespace(time=lambda: 1000.0, monotonic=lambda: clock[0])), \
+                     patch.object(api, "time", types.SimpleNamespace(time=lambda: 1000.0, monotonic=lambda: clock[0],
+                                                                    localtime=time.localtime, strftime=time.strftime)), \
                      patch.object(api, "convert_chunk_to_openai", side_effect=chunks), \
                      patch("builtins.print") as logged:
                     response = await self.complete()
@@ -377,6 +382,52 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("迭代=中断或失败" if interrupted else "迭代=读完", logs)
                 self.assertNotIn("本地模拟正文", logs)
                 self.assertNotIn("连接建立，正在实时流式输出", logs)
+
+    async def test_合成工具在只输出思考后报错时原地回退(self):
+        self.request_obj.stream = True
+
+        def chunk(*parts, reason=None):
+            return api.types.GenerateContentResponse(candidates=[api.types.Candidate(
+                content=api.types.Content(role="model", parts=list(parts)), finish_reason=reason)])
+
+        async def original():
+            yield chunk(api.types.Part(text="第一次思考", thought=True))
+            yield chunk(reason="MALFORMED_FUNCTION_CALL")
+
+        async def fallback():
+            yield chunk(api.types.Part(text="重复思考", thought=True))
+            yield chunk(api.types.Part(text="回退正文"), reason="STOP")
+
+        generate = AsyncMock(side_effect=[original(), fallback()])
+        client = types.SimpleNamespace(aio=types.SimpleNamespace(models=types.SimpleNamespace(
+            generate_content_stream=generate)))
+        spec = {"client": client, "model_to_call": "local-model", "fallback_model": None,
+                "fallback_client_factory": None}
+
+        def prepare(request, disable_sandbox=False):
+            gen_config = {} if disable_sandbox else {"tools": [{"function_declarations": [{"name": "compose_reply"}]}]}
+            return ({"prompt_func": lambda _: [], "request_obj": request, "gen_config_dict": gen_config,
+                     "prefill_text": "", "synthetic_tool_name": "" if disable_sandbox else "compose_reply"}, None)
+
+        with patch.object(self.express, "build_key_call_spec", return_value=spec), \
+             patch.object(self.express, "prepare_express_context", side_effect=prepare):
+            response = await self.complete()
+            output = "".join([frame async for frame in response.body_iterator])
+
+        self.assertEqual(generate.await_count, 2)
+        self.assertIn("tools", generate.await_args_list[0].kwargs["config"])
+        self.assertNotIn("tools", generate.await_args_list[1].kwargs["config"])
+        reasoning = [
+            choice["delta"]["reasoning_content"]
+            for line in output.splitlines()
+            if line.startswith("data: {")
+            for choice in json.loads(line[len("data: "):]).get("choices", [])
+            if "reasoning_content" in choice.get("delta", {})
+        ]
+        self.assertEqual(reasoning, ["第一次思考"])
+        self.assertIn("回退正文", output)
+        self.assertNotIn('"error":', output)
+        self.assertEqual(output.count("[DONE]"), 1)
 
 
 if __name__ == "__main__":

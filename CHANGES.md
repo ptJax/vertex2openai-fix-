@@ -1,3 +1,80 @@
+## 2026-11-19 私有部署流式与调用记录合并适配
+
+- 合入上游 `76d9f48` 共 38 个提交，包括流式帧瘦身、调用记录、用量统计、抗截断回退和模型能力更新。
+- 保留后台续传、900 秒总时限、逐轮停止和 SDK 首块观测。中途失败仍标记为错误，有效游标可读完剩余帧，普通重试会开启新轮次。
+- 缓冲回收优先清理已交付内容。按 UTF-8 帧字节和非流式 JSON 大小计算 64 MiB 软上限。
+- 原始响应采样和调用记录中的异常原文受出站调试开关控制。保留搜索与思考后缀的两种顺序，并按目标型号处理 `xhigh`。
+
+## 2026-11-18 流式抗截断（`compose_reply`）`MALFORMED_FUNCTION_CALL` 源头治本与末尾状态栏闭合标签保护
+
+### 1. 保留双必填门栓 + 移除过严 `parameters_json_schema` 扩展（`app/synthetic_wrapper.py`）
+- 保持 `required: ["content", "done"]` 与 `property_ordering: ["content", "done"]` 双阶段收敛门栓，防止长文末尾状态栏未写完提前闭合；
+- Express 通道 `compose_reply` 移除易在长文嵌套引号/标签下校验脱轨的 `parameters_json_schema` + `additionalProperties: False`，统一采用 Vertex 原生标准 `parameters`（`types.Schema`）声明，大幅压低 `MALFORMED_FUNCTION_CALL` 触发率；
+- 在传输控制指令中显式增加硬性约束：所有已打开的 XML/HTML 标签（`</...>`）、代码围栏与末尾状态栏面板必须在关闭 `content` 字符串及设置 `done=true` 之前完整配对闭合。
+
+### 2. 未出正文前的 `MALFORMED_FUNCTION_CALL` 零等待无感剥壳自愈 & 思考后空正文拦截（`app/upstreams/express_sdk.py`、`app/api_helpers.py`）
+- `prepare_express_context` 新增 `disable_sandbox=True` 纯净无沙箱上下文构建（干净剥离 `compose_reply` 声明及传输控制指令，保留预填充与客户端真实工具）；
+- 严格区分“已产出思考块（`reasoning_content`）”与“已产出可见正文/真实工具（`has_yielded_visible_body`）”，修复高思考档位下先吐出思考块、正文 0 字即崩工具调用却被漏判为 200 成功空回的 Bug；
+- 真流式下若尚未产出任何可见正文就遇到 `MALFORMED_FUNCTION_CALL / MALFORMED_RESPONSE / UNEXPECTED_TOOL_CALL`，不断开客户端 SSE 连接、0 等待就地剥离 `compose_reply` 回退原生流式输出正文，并自动过滤重连流中的重复思考块；假流式与非流式同步支持自动剥壳降级重试；补齐 `MALFORMED_*` → `finish_reason="length"` 映射。
+
+### 3. 修复 `$.done` 过早封口、中断尾窗冲刷与多行状态栏周期豁免（`app/message_processing.py`、`app/api_helpers.py`、`app/synthetic_wrapper.py`）
+- `FunctionCallStreamAssembler` 仅在 `not fc_will_continue` 或实锤命中溢出裁剪（`trimmed=True`）时才置 `_synth_eof_sealed = True`，确保 `$.done` 提前到达后尾随分片补发的闭合标签（如 `</affinity>`）无损保留；
+- Express 与 Studio 流式在中途/尾跳异常中断退出前，强制冲刷 `flush_synthetic_tail` 滑动尾窗（96～640 字），杜绝已接收在本地内存中的状态栏收尾标签被静默丢弃；
+- `analyze_synthetic_tail` 对含合法配对闭合标签（`paired_close_tag`）的片段予以周期裁剪豁免，并在存在未闭合 XML/HTML 容器标签时放宽流中普通重复阈值（`min_reps=18, min_total_len=280`）。
+
+### 4. 修复 Gemini 4 流式与压制思考下 Token 统计被清零或仅剩单个数（`0` / `8`）的 Bug（`app/api_helpers.py`、`app/message_processing.py`）
+- **流式跨帧单调 `max()` 保留**：防止上游在流式末尾附带的仅含 `{"traffic_type": "ON_DEMAND"}` 空壳包将前序帧已下发的真实 Token 统计覆盖回 `0`；
+- **`total_token_count` 总量守恒校核（`_reconcile_usage_counts`）**：兼容跨 SDK 版本 `model_extra` 驼峰字段读取；当开启压制思考导致 `thoughts_token_count` 仅返回 `0` 或 `8` 标记壳、或流式参数分片下 `candidates_token_count` 仅统计收尾壳时，自动通过 `total_token_count - prompt_token_count` 守恒差额精准还原真实的隐藏思考与正文 Token 数。
+
+---
+
+## 2026-11-16 新增控制台「调用记录」全链路追踪面板 & 修复原生思考 Token 统计漏计
+
+### 1. 控制台「🖥️ 运行日志」新增二级切换「📋 调用记录」明细面板（`app/logger.py`、`app/api_helpers.py`、`app/upstreams/cookie_proxy.py`、`app/main.py`）
+- **环形内存队列（`CallRecorder`）**：线程安全保留最近 200 条请求级调用摘要（自动淘汰最旧记录，零磁盘 I/O 开销），并通过 `/api/stats` 的 `records_version` 版本号驱动前端按需增量拉取（无新请求时零重绘、不打断已展开详情行）。
+- **精准区分标准模式与 Cookie 模式、拆分「入 / 思 / 正」三项 Token 与 `tok/s` 测速**：
+  - **Express 标准模式**：精确提取 Google 官方 `usage_metadata` 的 `prompt_token_count`（入）、`thoughts_token_count`（原生思考）与 `candidates_token_count`（正文输出），同时修复原概览页与日志漏计 `thoughts_token_count` 的问题；
+  - **Studio (Cookie) 模式**：针对私有 `batchGraphql` 不回传 `usageMetadata` 的特性，诚实标注 `Cookie 无回传` 并附带实际正文字数；
+  - **剥离重试耗时的纯速度算法**：真流式下基于上游首个模型 Token 到达时刻精确记录**真实首字响应时间（TTFT）**与**首字到流结束的纯吐字耗时**，计算真实流式 `tok/s`；假流式与非流式（原生一元整包返回）展示整包耗时与等效均速 `≈ xx tok/s`。
+- **精简凭证与状态徽章 + 点击展开重试/错误轨迹**：
+  - 支持 `全部 / 成功 / 失败` 三档筛选；自动高亮 `⚠️ 达上限截断`（`finish_reason=length`）；
+  - 成功时仅简洁展示最终命中的单一凭证（如 `Key #3` 或 `🍪 Cookie`），多凭证耗尽失败时汇总为 `试 N 凭证均败（止于 Key #X）`，点击任意行即可展开完整退避轨迹与错误诊断。
+
+---
+
+## 2026-11-14 根治长回复流式 O(N²) 帧膨胀变慢、弱网续传缓冲深度加固与原教旨抗截断升级
+
+### 0. 根治酒馆长回复流式「越写越慢」SSE 帧膨胀（降低 30~100 倍带宽与内存占用）
+- **问题根因**：Express 真流式 `convert_chunk_to_openai` 原先在**每一个普通增量 token 帧**的 `delta.extra_content.google.ordinary_parts` 中都重复携带从第 1 个字累积至今的全部正文列表，且 `json.dumps` 未启用 `ensure_ascii=False`（每个汉字转义为 `\uXXXX` 占 6 字节），导致 1.2 万字回复的 SSE 响应体平方级膨胀至 **9~15 MB**，并同步撑爆 `ResumableStore` 内存缓冲。
+- **收尾单发拓扑 + 相邻分片合并 + 原生 UTF-8 序列化**：
+  - Express 与 Studio 双通道真流式普通吐字帧/思考帧**彻底剥离 `extra_content`**，仅在收尾帧（`finish_reason` 发出时，含尾窗冲刷保底帧）或携带真实 `tool_calls` 帧时发送唯一一次 `extra_content`；假流式亦统一移至收尾帧发送；
+  - `ToolCallIndexer.record_ordinary_part` 与 Studio `_append_merged_ordinary_meta` 自动将相邻同类型（`text` / `thought`）增量合并为单个紧凑元素，避免上千碎字典膨胀；全链路 SSE 启用 `ensure_ascii=False`。
+- **弱网可靠续传缓冲（`app/resumable.py`、`app/routes/chat_api.py`）四处并发与内存漏洞修复**：
+  1. **修复同 `stream_id` 重试竞态误删新后台泵任务**：`register_pump` 的 `done_callback` 增加任务身份核验（`self._pumps.get(sid) is done_task`），`_cancel_if_abandoned` 与 `CancelledError` 清理增加缓冲区实例身份核验（`is buf`），彻底杜绝旧取消回调误杀新发起的重试流；
+  2. **修复半截断流残次品锁死 30 分钟无法重Roll的 Bug**：新增 `saw_midstream_error` 标记（补齐 `[Studio API 错误]` 识别）——若流在中途断网报错，带 `Last-Event-ID` / `resume_from` 的断线续传仍可拉取剩余帧，而酒馆用户直接重Roll（`start=0`）时自动丢弃残次缓冲并重新请求上游；
+  3. **已签收缓冲快速回收与 64MB 全局内存软顶**：客户端已完整收到 `[DONE]`（`fully_delivered=True`）的缓冲在 60 秒后即由清理器释放，不再傻留 30 分钟；`_evict_locked` 优先淘汰已签收缓冲并增加 64MB 总字节上限保护。
+
+### 1. 纯正假流式 / 非流式回归 + 有序双必填字段（`content` + `done`）协议级防未闭合
+- **保留原教旨上游一元调用**：
+  - **Express 假流式与非流式** 100% 调用 Google 原生一元 `client.aio.models.generate_content`（严禁混入 `stream_function_call_arguments`），由上游一次性完整生成返回，避免流式逐块审查导致的半路敏感词截断；仅在**真流式**下启用 `generate_content_stream` + `stream_function_call_arguments`；
+  - **Studio (Cookie) 假流式与非流式** 保持整包 `client.post` 一次性取回且不传 `streamFunctionCallArguments`。
+- **有序双必填字段（`content` + `done`）带外收敛机制（`build_emit_tool_declaration`）**：
+  - 将 `compose_reply` 从孤立单字段升级为静态固定的 `{"content": string, "done": boolean}` + `propertyOrdering: ["content", "done"]`（100% 保持 Vertex 隐式前缀缓存命中）；
+  - **治本防未闭合与防尾部幻觉**：Google 受限解码状态机（FSM）强制模型在写完 `content` 后必须闭合双引号并输出 `, "done": true}`，为模型注意力提供确定性的结构出口台阶，彻底消除单字段下在非流式/假流式/流式中把外层括号幻觉进 `content` 或卡在字符串内未闭合的问题；
+  - 真流式下网关一旦观测到 `$.done` 路径信号即确定 `content` 已协议级闭合，立即封口执行尾锚定检查，无需猜任何酒馆预设标签。
+
+### 2. Gemini 4 模型级非流式 / 假流式 `max_output_tokens` 精准限幅与官方 SDK 规范对齐
+- **精准区分 `4-hydrogen` (64K) 与 `4-argon` / `4-carbon` (32K)（`clamp_max_output_tokens`）**：
+  - 在非流式与假流式（一元 `generateContent`）下，`gemini-4-hydrogen` 上限为 `65536`（64K），而 `gemini-4-argon`、`gemini-4-carbon` 等其他 Gemini 4 模型自动将超出 `32768` 的 `max_output_tokens` 安全夹紧至 `32768`（32K），防止酒馆前端滑块拉满 64K 触发上游 400 超限报错或撞硬顶未闭合。
+- **官方 `streamFunctionCallArguments` 支持矩阵对齐**：真流式下对 Gemini 3+ / 4+ 文本模型（含 `3.5-flash-lite`）开启分片，对官方明确不支持的 `gemini-3.1-flash-lite` 与生图模型自动禁用，并支持客户端工具并存与协议报错自动剥离重试。
+- **边界修复**：修复 `is_gemini_response_valid` 预填充括号续写误判与空 `compose_reply` 放行 Bug；补齐短回复尾窗冲刷时的 `thought_signature` 保留（`pop_synth_signature`）；修复 Studio 顶层 GraphQL `errors` 解析及假流式/非流式降级时漏剥离 `compose_reply` 控制指令的问题。
+
+### 3. 移除破坏前缀缓存的随机注释注入 & 两档快速轮换退避策略
+- **彻底移除 `_build_retry_gen_config` 随机 HTML 注释加盐**：保持所有重试请求提示词 100% 纯净无扰，同时完整保留 `genai.Client` 的 `_CLIENT_CACHE` 连接池复用以节省容器内存、以及 `express_location=global` 默认路由。
+- **适配快速模式公共池高频 429 的两档退避（`_compute_smart_retry_wait`）**：不设跨请求长冷却禁闭、不强绑单 Key，保持清爽轮询；单次请求内切换到本轮尚未试过的另一把凭证时仅等 `0.3 ~ 0.6s` 立即换号敲门，所有可用凭证试满一整轮（或仅单凭证）时再按控制台 `retry_backoff_seconds`（带 `0.8 ~ 1.2` 随机错峰抖动）退避进入下一轮。
+
+---
+
 ## 2026-11-13 私有部署思考档位合并适配
 
 - 合入上游 `47e52b6`，新增 `gemini-4-hydrogen`，自动思考档位交由上游决定，保留显式请求、控制台和压制思考的优先级规则。
@@ -14,9 +91,16 @@
 
 ## 2026-11-12 抗截断词法状态机重构、思考签名全链路修复与 Gemini 4 系列规则精简
 
-### 0. 新增 `gemini-4-hydrogen` 与思考档位规则收敛
-- `vertexModels.json` 新增 `gemini-4-hydrogen`（自动支持 `-search` 后缀）。
-- **思考档位规则干净统一**：`3.7` 及以上版本（含 `gemini-4-*` 全系 `argon` / `carbon` / `hydrogen` 等）最低合法档位统一为 `low`（开启关闭/压制原生思考时统一发送 `low` + `include_thoughts: false`）；控制台选「自动」档位且未压制思考时，不再强塞网关猜测的默认档位，直接交由 Google 上游采用该模型真实的官方默认思考强度。
+### 0. 新增 `gemini-4-hydrogen`、`XHIGH` 第四思考档位与 64K 全模式输出适配
+- `vertexModels.json` 新增 `gemini-4-hydrogen`（自动支持 `-search` 后缀），`requirements.txt` 升级至官方要求的 `google-genai>=2.30.0` 并移除冗余依赖 `curl_cffi`。
+- **完整支持 Gemini 4 官方 `XHIGH` 档位（含工具调用场景）与 64K 全模式输出上限**：`gemini-4-*` 全系开放 `low / medium / high / xhigh` 四档（Express 与 Cookie 均统一按官方大写枚举 `"XHIGH"` 下发），并彻底修复原代码导致 `XHIGH` + 工具调用触发 `MALFORMED_RESPONSE` 的三处协议缺陷：
+  1. **修复历史工具消息 Part 顺序颠倒**：原代码在客户端剥离 `extra_content` 时把 `tool_parts`（`function_call`）排在了 `ordinary_parts`（`text`）之前，导致历史每一轮模型回复变成非法的 `[function_call, text]` 倒装结构，诱发 `XHIGH` 深思考模仿该倒装结构而被上游判为 `MALFORMED_RESPONSE`；现已严格修正为 `[ordinary_parts, tool_parts]` 因果顺序；
+  2. **客户端工具无损切换至 `parameters_json_schema`**：Express 通道不再将客户端 JSON Schema（如 Zod 的 `const` / `additionalProperties` / `anyOf`）塞入旧版 OpenAPI `parameters` 导致约束被静默丢弃，改用官方 `parameters_json_schema` 无损透传；
+  3. **禁止向 `FunctionCall` / `FunctionResponse` 注入伪造的 `call_xxx` ID**，保持历史 `FunctionCall` Part 与模型原始输出严格一致。
+- **修复 Express 真流式静默吞掉空回的 Bug（立即报错、不盲目重试）**：当未开启沙箱时上游返回 `MALFORMED_RESPONSE` 或空候选无正文，网关不再将其误判为正常完成并吐出空回复，而是立即返回明确报错（不执行无意义的重复重试）。
+- **根治工具思考签名错位漏接与长楼层刷屏（保留全历史哨兵保护防 `MALFORMED_RESPONSE`）**：
+  - 实测确认 Gemini 4 在历史旧楼层存在大量无签名 `functionCall` 时会因内部状态机失步必现 `finish_reason=MALFORMED_RESPONSE`（仅吐 14 tokens 即中断）：现已完整恢复对全历史无签名工具调用（每步首个调用）自动补全 `skip_thought_signature_validator` 免校验哨兵的保护；
+  - 修复同轮先输出思考/正文再发起工具调用时未将本轮签名绑定给工具、以及收尾块漏接签名的 Bug；新增 `NO_THOUGHT` 状态并将 `SignatureStore` 缓存扩容至 72 小时 / 20000 条，同时将多楼层哨兵提示合并为单行日志汇总，既保证 100% 正常生成又不刷屏。
 
 ### 1. 零前瞻确定性词法状态机（`LexicalState`）与代码/前端美化免误伤保护
 - **问题根因**：旧版 `sanitize_synthetic_tail` 采用无状态全文正则（如匹配 `]}` / `]})` / `}])}` 及 `Done!` 后空白）并在流式进行期以结构字符重复 `>= 2` 次即断流，导致正常 Python 嵌套括号（如 `foo({"a": [1]})`、多层缩进 `)\n)`）、Markdown 表格（`| --- | --- |`）、连续代码块与酒馆前端美化嵌套闭合标签（`</div></div>`）在流式或非流式下被误判腰斩；若简单放宽正则又会漏放真实的末尾闭合残片。

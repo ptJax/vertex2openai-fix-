@@ -142,6 +142,20 @@ class ResumableTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(buf.status, "error")
         await iterator.aclose()
 
+    async def test_字节软上限优先回收已交付回复(self):
+        pending, _ = await self.store.create_if_absent("pending", kind="json")
+        delivered, _ = await self.store.create_if_absent("delivered", kind="json")
+        active, _ = await self.store.create_if_absent("active")
+        await pending.finish(payload={"content": "待交付"})
+        await delivered.finish(payload={"content": "已交付"})
+        delivered.mark_delivered()
+        await active.append("data: 活动任务\n\n")
+        with patch.object(r, "MAX_BUFFER_BYTES", pending.byte_size + active.byte_size):
+            await self.store.sweep()
+        self.assertIsNone(await self.store.get("delivered"))
+        self.assertIs(await self.store.get("pending"), pending)
+        self.assertIs(await self.store.get("active"), active)
+
     async def test_超时后并发重试只产生一个新任务(self):
         old, _ = await self.store.create_if_absent("retry")
         old._deadline = time.monotonic() - 1

@@ -93,11 +93,11 @@ async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest
     stream_id, id_src = compute_stream_id(
         fastapi_request.headers, api_key or "", _request_fingerprint(request_obj))
 
+    start = _resume_start_seq(fastapi_request)
     buf, is_new = await resumable_store.create_if_absent(
-        stream_id, model=request_obj.model, kind="stream")
+        stream_id, model=request_obj.model, kind="stream", resume_from=start)
     if not is_new:
         # 命中在用的缓冲：重放已缓冲的部分并继续跟随上游直到本轮结束，不再请求上游。
-        start = _resume_start_seq(fastapi_request)
         buf.log_lifecycle("续传命中", f"来源={id_src}；起点={start}；跟读同一轮缓冲，不再请求上游")
         return StreamingResponse(
             sse_from_buffer(buf, start, fastapi_request=fastapi_request),
@@ -175,9 +175,8 @@ async def _resumable_stream(fastapi_request: Request, request_obj: OpenAIRequest
     if response is not None:
         return response
 
-    start = _resume_start_seq(fastapi_request)
     return StreamingResponse(
-        sse_from_buffer(buf, start, fastapi_request=fastapi_request),
+        sse_from_buffer(buf, 0, fastapi_request=fastapi_request),
         media_type="text/event-stream",
         headers=_resume_headers(stream_id),
     )

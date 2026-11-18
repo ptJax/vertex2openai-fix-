@@ -33,8 +33,11 @@ async def seed():
 with patch.object(model_loader, 'refresh_models_config_cache', AsyncMock(return_value=True)):
     with TestClient(main.app) as client:
         assert client.get('/api/tasks').status_code == 401
+        assert client.get('/api/records').status_code == 401
+        assert client.post('/api/records/clear').status_code == 401
         assert client.post('/api/tasks/fixture-one/cancel', json={'attempt_id': 'unknown'}).status_code == 401
         assert client.post('/api/login', json={'password': os.environ['API_KEY']}).status_code == 200
+        assert client.get('/api/records').json()['records'] == []
         html = client.get('/').text
         class DashboardParser(HTMLParser):
             def __init__(self):
@@ -51,6 +54,7 @@ with patch.object(model_loader, 'refresh_models_config_cache', AsyncMock(return_
         assert parser.tabs == ['overview', 'channel', 'params', 'tasks', 'logs']
         assert all(count == 1 for count in Counter(parser.ids).values()), '控制台存在重复控件 ID'
         assert '后台任务' in html and 'repeat(5,minmax(0,1fr))' in html
+        assert '调用记录' in html and 'pane-logs-term' in parser.ids
         assert '首包产出前若前端主动停止' not in html
         first, second = client.portal.call(seed)
         async def add_private_error():

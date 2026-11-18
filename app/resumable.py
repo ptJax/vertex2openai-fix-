@@ -48,6 +48,7 @@ from runtime_state import app_state
 
 # 终止帧：与 OpenAI 流一致，客户端见到它即可判定「本轮完整结束」
 DONE_FRAME = "data: [DONE]\n\n"
+MAX_BUFFER_BYTES = 64 * 1024 * 1024
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 WAIT_LOG_INTERVAL_SECONDS = 60.0
 
@@ -135,7 +136,7 @@ def is_error_frame(text: str) -> bool:
     for choice in data.get("choices") or []:
         content = (choice.get("delta") or {}).get("content") or ""
         if isinstance(content, str) and any(
-            tag in content for tag in ("[Studio 错误]", "[Studio 权限错误]", "[Studio 提示] 上游")
+            tag in content for tag in ("[Studio 错误]", "[Studio API 错误]", "[Studio 权限错误]", "[Studio 提示] 上游")
         ):
             return True
     return False
@@ -184,7 +185,10 @@ class ResumableBuffer:
         self.payload: Optional[dict] = None   # 非流式：完整 JSON 响应体
         self.status_code: int = 200
         self.fully_delivered = False          # 是否已有读者完整读到终止帧
+        self.delivered_at: Optional[float] = None
         self.has_model_output = False
+        self.saw_midstream_error = False
+        self.byte_size = 0
         self.readers = 0
         self._cond = asyncio.Condition()
         self._timeout_seconds = upstream_timeout_seconds()
@@ -242,10 +246,11 @@ class ResumableBuffer:
                 return False
             error = {"error": {"message": message, "type": error_type, "code": code}}
             if self.kind == "stream":
-                self.events.append(frame_with_id(len(self.events), f"data: {json.dumps(error, ensure_ascii=False)}\n\n"))
-                self.events.append(frame_with_id(len(self.events), DONE_FRAME))
+                self._append_frame(frame_with_id(len(self.events), f"data: {json.dumps(error, ensure_ascii=False)}\n\n"))
+                self._append_frame(frame_with_id(len(self.events), DONE_FRAME))
             else:
                 self.payload = error
+                self.byte_size = len(json.dumps(error, ensure_ascii=False).encode("utf-8", errors="replace"))
             self.status = "error"
             self.error = message
             self.status_code = code
@@ -280,13 +285,17 @@ class ResumableBuffer:
 
     # ---------- 写入端（后台泵任务持有） ----------
 
+    def _append_frame(self, frame: str) -> None:
+        self.events.append(frame)
+        self.byte_size += len(frame.encode("utf-8", errors="replace"))
+
     async def append(self, frame: str, is_model_output: bool = False) -> int:
         async with self._cond:
             if self.done:
                 return -1
             if is_model_output:
                 self.has_model_output = True
-            self.events.append(frame)
+            self._append_frame(frame)
             self._last_event_at = time.monotonic()
             self._cond.notify_all()
             return len(self.events) - 1
@@ -300,6 +309,7 @@ class ResumableBuffer:
             self.error = error
             if payload is not None:
                 self.payload = payload
+                self.byte_size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8", errors="replace"))
             if status_code is not None:
                 self.status_code = status_code
             self.finished_at = time.time()
@@ -367,6 +377,8 @@ class ResumableBuffer:
         """读者已把终止帧交付出去：下一次同指纹请求应视为新生成，而不是重放。"""
         self.fully_delivered = True
         self.last_access = time.time()
+        if self.delivered_at is None:
+            self.delivered_at = self.last_access
 
     def meta(self) -> dict:
         return {
@@ -379,6 +391,7 @@ class ResumableBuffer:
             "phase": self.phase,
             "error": self.error,
             "events": len(self.events),
+            "bytes": self.byte_size,
             "next": len(self.events),
             "done": self.done,
             "fully_delivered": self.fully_delivered,
@@ -416,7 +429,7 @@ class ResumableStore:
             return buf
 
     async def create_if_absent(self, stream_id: str, model: str = "",
-                               kind: str = "stream") -> Tuple[ResumableBuffer, bool]:
+                               kind: str = "stream", resume_from: int = 0) -> Tuple[ResumableBuffer, bool]:
         """原子地「占位建缓冲」。返回 (缓冲区, 是否是本次新建的)。
 
         `get` → 调上游 → `create` 三步之间有竞态窗口：并发的同一请求会各打一次上游，
@@ -427,7 +440,11 @@ class ResumableStore:
             buf = self._buffers.get(stream_id)
             if buf is not None:
                 await buf.expire_if_stalled()
-                if (buf.kind != kind or buf.fully_delivered or buf.status == "error"
+                resume_failed_stream = (
+                    kind == buf.kind == "stream" and buf.saw_midstream_error
+                    and buf.has_model_output and 0 < resume_from < buf.next_seq
+                )
+                if (buf.kind != kind or buf.fully_delivered or (buf.status == "error" and not resume_failed_stream)
                         or (buf.done and buf.kind == "stream" and not buf.has_model_output)):
                     await self._drop_locked(stream_id)
                     buf = None
@@ -502,16 +519,18 @@ class ResumableStore:
         self._pumps.clear()
 
     async def _evict_locked(self) -> None:
-        """容量上限：优先淘汰最旧的「已完成」缓冲；实在没有就淘汰最旧的。"""
+        """字节软上限只回收无读者的已完成缓冲，优先回收已经交付的。"""
         limit = max_streams()
-        if len(self._buffers) <= limit:
+        total_bytes = sum(buf.byte_size for buf in self._buffers.values())
+        if len(self._buffers) <= limit and total_bytes <= MAX_BUFFER_BYTES:
             return
         finished = sorted((b for b in self._buffers.values() if b.done and b.readers == 0),
-                          key=lambda x: x.finished_at or x.created_at)
+                          key=lambda x: (not x.fully_delivered, x.finished_at or x.created_at))
         for buf in finished:
-            if len(self._buffers) <= limit:
+            if len(self._buffers) <= limit and total_bytes <= MAX_BUFFER_BYTES:
                 return
             await self._drop_locked(buf.id)
+            total_bytes -= buf.byte_size
         while len(self._buffers) > limit:
             oldest = min(self._buffers.values(), key=lambda x: x.created_at)
             await self._drop_locked(oldest.id)
@@ -529,7 +548,14 @@ class ResumableStore:
                 if buf.readers > 0:
                     continue
                 ref = buf.finished_at or buf.last_access
-                if buf.done and (now - ref) > (5.0 if buf.status == "error" else ttl):
+                if buf.status == "error" and not buf.saw_midstream_error:
+                    retention = 5.0
+                elif buf.delivered_at is not None:
+                    ref = buf.delivered_at
+                    retention = min(ttl, 60.0)
+                else:
+                    retention = ttl
+                if buf.done and (now - ref) > retention:
                     await self._drop_locked(sid)
                     removed += 1
             await self._evict_locked()
@@ -607,6 +633,7 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any]) -
             return
         if not buf.events or not buf.events[-1].strip().endswith("[DONE]"):
             await buf.append(frame_with_id(buf.next_seq, DONE_FRAME))
+        buf.saw_midstream_error = saw_error and buf.has_model_output
         await buf.finish("error" if saw_error else "done",
                          error="上游返回错误响应。" if saw_error else None,
                          status_code=502 if saw_error else 200)
@@ -617,6 +644,7 @@ async def pump_stream(buf: ResumableBuffer, body_iterator: AsyncIterator[Any]) -
         pass  # 截止时间处理已经写入错误及终止帧。
     except Exception as e:
         buf.log_lifecycle("上游读取异常", f"异常类型={type(e).__name__}")
+        buf.saw_midstream_error = buf.has_model_output
         await buf.fail(str(e)[:1024], 500, "upstream_error")
     finally:
         aclose = getattr(body_iterator, "aclose", None)

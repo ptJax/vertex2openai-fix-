@@ -30,13 +30,13 @@ app_state.update_settings({'native_thinking_mode': 'off'})
 for model, lowest in (('gemini-3.6-flash', 'minimal'), ('gemini-3.7-flash', 'low'),
                       ('gemini-4-hydrogen', 'low')):
     req = request(model, reasoning_effort='xhigh')
-    assert express_thinking(model, req, False) == {'thinking_level': lowest, 'include_thoughts': False}
+    assert express_thinking(model, req, False) == {'thinking_level': lowest.upper(), 'include_thoughts': False}
     assert cookie_thinking(model, req) == {'thinkingLevel': lowest.upper(), 'includeThoughts': False}
 
 app_state.update_settings({'native_thinking_mode': 'console', 'thinking_g3_level': 'high',
                            'prefill_suppress_thinking': True})
 req = request('gemini-4-hydrogen', reasoning_effort='low')
-assert express_thinking(req.model, req, False, prefill_active=True)['thinking_level'] == 'high'
+assert express_thinking(req.model, req, False, prefill_active=True)['thinking_level'] == 'HIGH'
 assert cookie_thinking(req.model, req, prefill_active=True)['includeThoughts'] is True
 
 app_state.update_settings({'native_thinking_mode': 'request', 'thinking_g3_level': ''})
@@ -49,7 +49,7 @@ for name, level in (('gemini-4-hydrogen-think-high-search', 'high'),
     req = request(name)
     express = express_thinking(base, req, False)
     cookie = cookie_thinking(base, req)
-    assert express['thinking_level'] == level, (name, express)
+    assert express['thinking_level'] == level.upper(), (name, express)
     assert cookie['thinkingLevel'] == level.upper(), (name, cookie)
     assert express['include_thoughts'] == ('off' not in name)
 
@@ -64,6 +64,14 @@ for name in ('gemini-4-hydrogen-search-think-high', 'gemini-4-hydrogen-think-hig
     assert app_state.get_effective_settings(name)['thinking_g3_level'] == 'medium', name
 app_state.set_model_override('gemini-4-hydrogen-search-think-high', {'thinking_g3_level': 'low'})
 assert app_state.get_effective_settings('gemini-4-hydrogen-search-think-high')['thinking_g3_level'] == 'low'
+for model, effective_level in (('gemini-4-hydrogen', 'XHIGH'), ('gemini-4-argon', 'HIGH')):
+    for suffix in ('-think-xhigh-search', '-search-think-xhigh'):
+        name = model + suffix
+        assert _normalize_model_name(name) == (model, True)
+        assert express_thinking(model, request(name), False)['thinking_level'] == effective_level
+        assert cookie_thinking(model, request(name))['thinkingLevel'] == effective_level
+assert mc.clamp_max_output_tokens('gemini-4-carbon', 65536, is_real_stream=False) == 32768
+assert mc.clamp_max_output_tokens('gemini-4-hydrogen', 65536, is_real_stream=False) == 65536
 print('双通道自动/压制/控制台思考档位、后缀组合及覆盖设置继承检查通过。')
 '''
 

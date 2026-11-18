@@ -22,6 +22,7 @@ from synthetic_wrapper import (
     extract_raw_synthetic_text,
     extract_synthetic_content,
     is_content_json_path,
+    is_done_json_path,
     make_bad_woman_response_id,
     prefill_appears_repeated,
 )
@@ -209,6 +210,8 @@ def build_tool_call_id(fc: Any, part: Any,
         signature_store.put_record(real_id, SignatureRecord(SignatureState.SIGNED, sig))
     elif missing_state is SignatureState.UNSIGNED_FOLLOWER:
         signature_store.put_unsigned_follower(real_id)
+    elif missing_state is SignatureState.NO_THOUGHT:
+        signature_store.put_no_thought(real_id)
     else:
         signature_store.put_unknown(real_id)
     return real_id
@@ -217,7 +220,8 @@ def build_tool_call_id(fc: Any, part: Any,
 def resolve_tool_call_signature(tool_call_id: str,
                                 require_signature: bool = False,
                                 explicit_signature: Optional[bytes] = None,
-                                explicit_unsigned: bool = False) -> Tuple[str, Optional[bytes]]:
+                                explicit_unsigned: bool = False,
+                                fallback_counter: Optional[List[int]] = None) -> Tuple[str, Optional[bytes]]:
     """Restore (real id, signature) with explicit OpenAI metadata first."""
     real_id = tool_call_id or ""
     sig: Optional[bytes] = explicit_signature
@@ -235,11 +239,15 @@ def resolve_tool_call_signature(tool_call_id: str,
         sig = record.signature
     is_unsigned_follower = explicit_unsigned or bool(
         record and record.state is SignatureState.UNSIGNED_FOLLOWER)
+    is_native_no_thought = bool(record and record.state is SignatureState.NO_THOUGHT)
 
     if sig is None and require_signature and not is_unsigned_follower:
         sig = SKIP_VALIDATOR_SENTINEL
-        print("⚠️ [工具调用] 必需的思考签名无法恢复，已使用官方跳过校验哨兵。"
-              "请求不会失败，但模型表现可能下降。")
+        if not is_native_no_thought:
+            if fallback_counter is not None:
+                fallback_counter[0] += 1
+            else:
+                print("⚠️ [工具调用] 历史工具调用未携带思考签名，已自动补全官方跳过校验哨兵。")
 
     return real_id, sig
 
@@ -978,19 +986,28 @@ class FunctionCallStreamAssembler:
         self.synthetic_halted: bool = False
         self._synth_eof_sealed: bool = False
         self._pending_is_synthetic: bool = False
+        self._saw_synth_partial: bool = False
         self._last_synth_path: str = ""
         self._synth_signature: Optional[bytes] = None
-        self._captured_synth_sig: Optional[bytes] = None
+        self._turn_signature: Optional[bytes] = None
         self._real_calls_emitted: int = 0
         self._synth_tail_buf: str = ""
+        self._synth_total_received: int = 0
         self._lex_state: LexicalState = LexicalState()
         self._lex_seeded: bool = not bool(self.prefill_text)
 
+    def note_turn_signature(self, sig: Optional[bytes]) -> None:
+        """记录本轮候选在普通文本/思考 Part 或收尾块上收到的真实思考签名，供同轮无独立签名的首个工具调用自动继承。"""
+        if sig:
+            self._turn_signature = sig
+
     def _attach_fallback_synth_sig(self, calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """当同轮合成工具占用了唯一的真思考签名，而首个真实工具无签名时，自动将真签名继承给首个真实工具。"""
+        """当同轮前面 Part 或合成工具携带了真实思考签名，而首个真实工具自身无签名时，自动将真签名继承给首个真实工具。"""
         for item in calls:
-            if self._real_calls_emitted == 0 and not item.get("thought_signature") and self._captured_synth_sig:
-                item["thought_signature"] = self._captured_synth_sig
+            if item.get("thought_signature"):
+                self._turn_signature = item["thought_signature"]
+            elif self._real_calls_emitted == 0 and self._turn_signature:
+                item["thought_signature"] = self._turn_signature
             self._real_calls_emitted += 1
         return calls
 
@@ -1008,8 +1025,20 @@ class FunctionCallStreamAssembler:
     def has_pending(self) -> bool:
         return self._pending is not None
 
+    def has_received_synthetic_text(self) -> bool:
+        return self._synth_total_received > 0 or bool(self._synth_tail_buf)
+
+    def pop_synth_signature(self) -> Optional[bytes]:
+        """取出尚未随增量发出的合成工具思考签名（用于短回复在 flush_synthetic_tail 收尾时无损补挂签名）。"""
+        sig = self._synth_signature
+        self._synth_signature = None
+        return sig
+
     def flush_synthetic_tail(self) -> str:
         """冲刷合成工具滑动尾窗中剩余的文本（流结束时调用，执行 EOF 级词法感知修剪）。"""
+        self._saw_synth_partial = False
+        self._pending_is_synthetic = False
+        self._last_synth_path = ""
         if not self._synth_tail_buf:
             return ""
         raw = self._synth_tail_buf
@@ -1052,11 +1081,15 @@ class FunctionCallStreamAssembler:
         if self.synthetic_tool_name:
             if fc_name == self.synthetic_tool_name:
                 is_synth = True
-            elif not fc_name and self._pending_is_synthetic:
+            elif not fc_name and (self._pending_is_synthetic or self._synth_eof_sealed or self.synthetic_halted):
                 is_synth = True
 
         if is_synth:
             if self.synthetic_halted or self._synth_eof_sealed:
+                if thought_signature:
+                    self._synth_signature = thought_signature
+                    self._turn_signature = thought_signature
+                self._pending_is_synthetic = bool(fc_will_continue)
                 return [], "", None
 
             ready_real: List[Dict[str, Any]] = []
@@ -1067,13 +1100,14 @@ class FunctionCallStreamAssembler:
             self._pending_is_synthetic = bool(fc_will_continue)
             if thought_signature:
                 self._synth_signature = thought_signature
-                self._captured_synth_sig = thought_signature
+                self._turn_signature = thought_signature
             if ready_real:
                 self._attach_fallback_synth_sig(ready_real)
 
             has_args = isinstance(fc_args, dict) and len(fc_args) > 0
             has_partial = isinstance(fc_partial, list) and len(fc_partial) > 0
             synth_deltas: List[str] = []
+            saw_done_signal = False
 
             if has_partial:
                 for parg in fc_partial:
@@ -1085,12 +1119,16 @@ class FunctionCallStreamAssembler:
                     path_str = str(raw_path or "").strip() or self._last_synth_path
                     if path_str:
                         self._last_synth_path = path_str
+                    tokens = _parse_json_path_tokens(path_str)
+                    if is_done_json_path(tokens, path_str):
+                        saw_done_signal = True
+                        continue
                     has_val, val, _ = _extract_partial_arg_value(parg)
                     if has_val and isinstance(val, str) and val:
-                        tokens = _parse_json_path_tokens(path_str)
                         if is_content_json_path(tokens, path_str) or not tokens:
                             synth_deltas.append(val)
-            elif has_args:
+                            self._saw_synth_partial = True
+            elif has_args and not self._saw_synth_partial:
                 raw_extracted = extract_raw_synthetic_text(fc_args, emit_tool_name=self.synthetic_tool_name)
                 if raw_extracted:
                     synth_deltas.append(raw_extracted)
@@ -1098,12 +1136,16 @@ class FunctionCallStreamAssembler:
             incoming_text = "".join(synth_deltas)
             if incoming_text:
                 self._synth_tail_buf += incoming_text
+                self._synth_total_received += len(incoming_text)
 
-            self._ensure_lex_seeded(force=(not fc_will_continue))
+            self._ensure_lex_seeded(force=(not fc_will_continue or saw_done_signal))
 
-            if not fc_will_continue:
-                # 合成工具本轮调用正常收敛结束：执行 EOF 级尾锚定词法修剪（不断流，保留后续 usage/tool_calls）
+            if not fc_will_continue or saw_done_signal:
+                # 合成工具本轮调用正常收敛结束（或已收到 $.done 信号）：冲刷当前尾窗，但仅在 not fc_will_continue 或实锤裁剪时才封死 _synth_eof_sealed，
+                # 防止 $.done 提前到达时吞掉紧随其后的尾随闭合标签分片（如 </affinity> / </status>）！
                 self._last_synth_path = ""
+                if not fc_will_continue:
+                    self._saw_synth_partial = False
                 clean_buf, trimmed, _ = analyze_synthetic_tail(
                     self._synth_tail_buf,
                     emit_tool_name=self.synthetic_tool_name,
@@ -1112,7 +1154,7 @@ class FunctionCallStreamAssembler:
                 )
                 self._synth_tail_buf = ""
                 self._lex_state.feed(clean_buf)
-                if trimmed:
+                if not fc_will_continue or trimmed:
                     self._synth_eof_sealed = True
                 sig_to_emit = self._synth_signature
                 self._synth_signature = None
@@ -1135,6 +1177,7 @@ class FunctionCallStreamAssembler:
             if halted:
                 self.synthetic_halted = True
                 self._pending_is_synthetic = False
+                self._saw_synth_partial = False
                 self._last_synth_path = ""
                 self._synth_tail_buf = ""
                 self._ensure_lex_seeded(force=True)
@@ -1184,6 +1227,9 @@ class FunctionCallStreamAssembler:
             fc_partial = getattr(fc, "partial_args", None)
             fc_will_continue = bool(getattr(fc, "will_continue", False))
 
+        if thought_signature:
+            self._turn_signature = thought_signature
+
         has_args = isinstance(fc_args, dict) and len(fc_args) > 0
         has_partial = isinstance(fc_partial, list) and len(fc_partial) > 0
 
@@ -1192,7 +1238,10 @@ class FunctionCallStreamAssembler:
 
         ready: List[Dict[str, Any]] = []
 
-        if self._pending is not None and fc_name and self._pending["name"] and fc_name != self._pending["name"]:
+        if self._pending is not None and (
+            (fc_name and self._pending["name"] and fc_name != self._pending["name"])
+            or (fc_id and self._pending.get("id") and fc_id != self._pending["id"])
+        ):
             ready.append(self._finalize_pending())
 
         if self._pending is None and fc_name and not has_partial and not fc_will_continue:
@@ -1407,6 +1456,7 @@ def create_gemini_prompt(
     messages = sanitize_orphan_tool_turns(messages)
     require_sig = _requires_signature(model_name)
     raw_gemini_messages = []
+    tool_sig_fallback_cnt = [0]
     tool_name_by_id = {}
     for prior in messages:
         for tool_call in (getattr(prior, "tool_calls", None) or []):
@@ -1437,7 +1487,7 @@ def create_gemini_prompt(
                 tool_output_data = _coerce_tool_response(message.content)
 
                 func_resp_kwargs = {"name": function_name, "response": tool_output_data}
-                if real_tool_id:
+                if real_tool_id and real_tool_id.startswith("function-call-"):
                     func_resp_kwargs["id"] = real_tool_id
 
                 try:
@@ -1467,13 +1517,14 @@ def create_gemini_prompt(
                 explicit_sig, _ = signature_from_extra(tool_call)
                 real_tool_id, thought_sig_bytes = resolve_tool_call_signature(
                     tool_call_id_str,
-                    require_signature=require_sig and tool_index == 0,
+                    require_signature=(require_sig and tool_index == 0),
                     explicit_signature=explicit_sig,
                     explicit_unsigned=tool_index > 0,
+                    fallback_counter=tool_sig_fallback_cnt,
                 )
 
                 fc_kwargs = {"name": function_name, "args": parsed_arguments}
-                if real_tool_id:
+                if real_tool_id and real_tool_id.startswith("function-call-"):
                     fc_kwargs["id"] = real_tool_id
 
                 try:
@@ -1534,22 +1585,28 @@ def create_gemini_prompt(
                             used_ordinary.add(i)
                 ordered.extend(p for i, p in enumerate(ordinary_parts) if i not in used_ordinary)
                 ordered.extend(p for i, p in enumerate(tool_parts) if i not in used_tools)
-                # 若排在前面的 ordinary Part 已携带真实签名，避免同轮后续 function_call 重复挂同一签名或跳过哨兵
-                seen_prior_sig = False
-                for idx_ord, p_ord in enumerate(ordered):
-                    p_sig = getattr(p_ord, "thought_signature", None)
-                    if getattr(p_ord, "function_call", None) is not None:
-                        if seen_prior_sig and p_sig:
-                            try:
-                                ordered[idx_ord] = p_ord.model_copy(update={"thought_signature": None})
-                            except Exception:
-                                pass
-                    elif p_sig:
-                        seen_prior_sig = True
-                parts.extend(ordered)
             else:
-                parts.extend(tool_parts)
-                parts.extend(ordinary_parts)
+                # 严格遵守 Gemini 生成因果拓扑：先输出思考/正文 (ordinary_parts)，最后发起函数调用 (tool_parts)！
+                ordered = list(ordinary_parts) + list(tool_parts)
+
+            # 当本轮包含 function_call 且首个 function_call 已携带签名时，清理前面非思考普通文本块上的重复签名（防双签名冲突）
+            has_signed_fc = any(
+                getattr(p_chk, "function_call", None) is not None and getattr(p_chk, "thought_signature", None)
+                for p_chk in ordered
+            )
+            if has_signed_fc:
+                for idx_ord, p_ord in enumerate(ordered):
+                    if (
+                        getattr(p_ord, "function_call", None) is None
+                        and not getattr(p_ord, "thought", None)
+                        and getattr(p_ord, "inline_data", None) is None
+                        and getattr(p_ord, "thought_signature", None)
+                    ):
+                        try:
+                            ordered[idx_ord] = p_ord.model_copy(update={"thought_signature": None})
+                        except Exception:
+                            pass
+            parts.extend(ordered)
         else:
             message_sig, signature_kind = signature_from_extra(message)
             reasoning = getattr(message, "reasoning_content", None)
@@ -1705,13 +1762,16 @@ def create_gemini_prompt(
         return bool(content.parts) and all(
             getattr(p, "function_response", None) is not None for p in content.parts)
 
+    def _has_function_call(content: types.Content) -> bool:
+        return any(getattr(p, "function_call", None) is not None for p in (content.parts or []))
+
     merged_messages = []
     for msg in raw_gemini_messages:
         if merged_messages and merged_messages[-1].role == msg.role:
             previous = merged_messages[-1]
             previous_is_results = _is_function_response_only(previous)
             current_is_results = _is_function_response_only(msg)
-            if previous_is_results != current_is_results:
+            if previous_is_results != current_is_results or _has_function_call(previous):
                 merged_messages.append(msg)
                 continue
             if _is_text_only(previous) and _is_text_only(msg):
@@ -1722,6 +1782,9 @@ def create_gemini_prompt(
 
     if not merged_messages:
         merged_messages.append(types.Content(role="user", parts=[types.Part.from_text(text="继续")]))
+
+    if tool_sig_fallback_cnt[0] > 0:
+        print(f"ℹ️ [工具历史] 已为历史记录中 {tool_sig_fallback_cnt[0]} 处旧工具调用自动补全官方免校验哨兵（请求不受影响）。")
 
     return merged_messages
 
@@ -2081,7 +2144,10 @@ def process_gemini_response_to_openai_dict(
             order_descriptors = []
             message_signature = None
             message_signature_kind = None
-            orphan_synth_sig: Optional[bytes] = None
+            turn_any_sig: Optional[bytes] = next(
+                (_signature_bytes(p_s, getattr(p_s, "function_call", None)) for p_s in parts_in_order if _signature_bytes(p_s, getattr(p_s, "function_call", None))),
+                None,
+            )
             for part in parts_in_order:
                 fc = getattr(part, "function_call", None)
                 sig = _signature_bytes(part, fc)
@@ -2098,14 +2164,16 @@ def process_gemini_response_to_openai_dict(
                         if sig:
                             message_signature = sig
                             message_signature_kind = "text"
-                            orphan_synth_sig = sig
                         continue
-                    # 若合成工具排在前面占用了真实签名，而首个真实工具无签名，直接继承真实签名供无扩展客户端回放
-                    if sig is None and tool_index == 0 and orphan_synth_sig is not None:
-                        sig = orphan_synth_sig
+                    # 若本轮前面的思考/文本/合成工具携带了真实签名，而首个真实工具无签名，直接继承真实签名
+                    if sig is None and tool_index == 0 and turn_any_sig is not None:
+                        sig = turn_any_sig
                         part = part.model_copy(update={"thought_signature": sig})
-                    missing_state = (SignatureState.UNSIGNED_FOLLOWER if tool_index > 0
-                                     else SignatureState.UNKNOWN)
+                    missing_state = (
+                        SignatureState.UNSIGNED_FOLLOWER
+                        if tool_index > 0
+                        else SignatureState.NO_THOUGHT
+                    )
                     tool_call_id = build_tool_call_id(fc, part, missing_state=missing_state)
                     tool_payload = {
                         "id": tool_call_id,
@@ -2194,23 +2262,31 @@ def process_gemini_response_to_openai_dict(
     else:
         choices.append({"index": 0, "message": {"role": "assistant", "content": None}, "finish_reason": "stop"})
 
-    usage_data = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    if hasattr(gemini_response_obj, "usage_metadata"):
+    usage_data: Dict[str, Any] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    if hasattr(gemini_response_obj, "usage_metadata") and gemini_response_obj.usage_metadata is not None:
         um = gemini_response_obj.usage_metadata
-        if hasattr(um, "prompt_token_count"):
-            usage_data["prompt_tokens"] = um.prompt_token_count
-        if hasattr(um, "candidates_token_count"):
-            usage_data["completion_tokens"] = um.candidates_token_count
-            if hasattr(um, "total_token_count"):
-                usage_data["total_tokens"] = um.total_token_count
-            else:
-                usage_data["total_tokens"] = usage_data["prompt_tokens"] + usage_data["completion_tokens"]
-        elif hasattr(um, "total_token_count"):
-            usage_data["total_tokens"] = um.total_token_count
-            if usage_data["prompt_tokens"] > 0 and usage_data["total_tokens"] > usage_data["prompt_tokens"]:
-                usage_data["completion_tokens"] = usage_data["total_tokens"] - usage_data["prompt_tokens"]
-        else:
-            usage_data["total_tokens"] = usage_data["prompt_tokens"]
+        p_tk = int(getattr(um, "prompt_token_count", 0) or 0)
+        out_tk = int(getattr(um, "candidates_token_count", 0) or 0)
+        raw_th = getattr(um, "thoughts_token_count", None)
+        if raw_th is None:
+            raw_th = getattr(um, "thought_token_count", None)
+        tool_p_tk = int(getattr(um, "tool_use_prompt_token_count", 0) or 0)
+        raw_tot = getattr(um, "total_token_count", None)
+        if raw_tot is None and isinstance(getattr(um, "model_extra", None), dict):
+            raw_tot = um.model_extra.get("totalTokenCount") or um.model_extra.get("total_token_count")
+        if raw_th is None and isinstance(getattr(um, "model_extra", None), dict):
+            raw_th = um.model_extra.get("thoughtsTokenCount") or um.model_extra.get("thoughts_token_count")
+        th_tk = int(raw_th or 0) if raw_th is not None else 0
+        if raw_tot and int(raw_tot) > (p_tk + out_tk + tool_p_tk + th_tk):
+            residual_gen = int(raw_tot) - p_tk - tool_p_tk
+            th_tk = max(th_tk, residual_gen - out_tk)
+        comp_tk = out_tk + th_tk
+        tot_tk = int(raw_tot) if raw_tot else (p_tk + comp_tk)
+        usage_data["prompt_tokens"] = p_tk
+        usage_data["completion_tokens"] = comp_tk
+        usage_data["total_tokens"] = tot_tk
+        if th_tk > 0:
+            usage_data["completion_tokens_details"] = {"reasoning_tokens": th_tk}
 
     return {
         "id": base_id, "object": "chat.completion", "created": response_timestamp,

@@ -87,8 +87,48 @@ def _check_sdk_supports_params_json_schema() -> bool:
         return False
 
 
+def _resolve_schema_prop_ordering_key() -> Optional[str]:
+    try:
+        schema_cls = getattr(types, "Schema", None)
+        if schema_cls is None:
+            return "property_ordering"
+        fields = getattr(schema_cls, "model_fields", None) or {}
+        if "property_ordering" in fields:
+            return "property_ordering"
+        if "propertyOrdering" in fields:
+            return "propertyOrdering"
+        ann = getattr(schema_cls, "__annotations__", None) or {}
+        if "property_ordering" in ann:
+            return "property_ordering"
+        if "propertyOrdering" in ann:
+            return "propertyOrdering"
+    except Exception:
+        pass
+    return None
+
+
 _SDK_SUPPORTS_STREAM_FC_ARGS = _check_sdk_supports_stream_fc_args()
 _SDK_SUPPORTS_PARAMS_JSON_SCHEMA = _check_sdk_supports_params_json_schema()
+_SCHEMA_PROP_ORDER_KEY = _resolve_schema_prop_ordering_key()
+
+_MALFORMED_TOOL_FINISH_REASONS = frozenset({
+    "MALFORMED_FUNCTION_CALL",
+    "MALFORMED_RESPONSE",
+    "UNEXPECTED_TOOL_CALL",
+})
+
+
+def is_malformed_tool_finish(resp_or_chunk: Any) -> bool:
+    """检测上游候选是否因工具调用/解码格式畸形中断（MALFORMED_FUNCTION_CALL / MALFORMED_RESPONSE / UNEXPECTED_TOOL_CALL）。"""
+    cands = getattr(resp_or_chunk, "candidates", None) or []
+    for cand in cands:
+        fr = getattr(cand, "finish_reason", None)
+        if not fr:
+            continue
+        fr_str = (getattr(fr, "name", None) or str(fr)).strip().upper()
+        if any(tag in fr_str for tag in _MALFORMED_TOOL_FINISH_REASONS):
+            return True
+    return False
 
 
 @dataclass
@@ -192,13 +232,18 @@ def build_emit_tool_declaration(
     emit_tool_name: str,
     for_cookie: bool = False,
 ) -> Dict[str, Any]:
-    """构建通用单字段 content 传输工具声明：
-    1. 全局固定官方标准描述，保证命中 Vertex 隐式前缀缓存并明确生命周期终止条件；
-    2. Express 模式使用 parameters_json_schema + additionalProperties: False；
-    3. Cookie 模式使用标准 parameters（不含 additionalProperties，防止 batchGraphql 校验拒绝）。
+    """构建有序双必填字段 (content + done) 抗截断传输工具声明：
+    1. 全局静态固定描述与 Schema，100% 保证命中 Vertex 隐式前缀缓存；
+    2. 保留 required: ["content", "done"] 与 property_ordering 双阶段收敛门栓，防止末尾状态栏未写完提前封口；
+    3. 统一采用 Vertex 原生标准 parameters（移除过严易脱轨的 parameters_json_schema + additionalProperties: False），
+       激活最稳定的原生 Schema 解码器，从源头大幅消除长文嵌套引号/标签下的 MALFORMED_FUNCTION_CALL。
     """
-    desc = "Deliver the complete user-visible reply as text; end the call when the requested content is complete."
-    content_desc = "The requested reply itself, preserving its language, sections, formatting and markup."
+    desc = "Deliver the complete user-visible reply as text, then set done to true to end the call."
+    content_desc = (
+        "The complete user-visible reply itself, preserving its language, code blocks, sections, formatting, "
+        "all closing tags and trailing status panels."
+    )
+    done_desc = "Set to true only after all requested content and all closing tags are complete."
     base_schema: Dict[str, Any] = {
         "type": "object",
         "properties": {
@@ -206,16 +251,20 @@ def build_emit_tool_declaration(
                 "type": "string",
                 "description": content_desc,
             },
+            "done": {
+                "type": "boolean",
+                "description": done_desc,
+            },
         },
-        "required": ["content"],
+        "required": ["content", "done"],
     }
-    if not for_cookie and _SDK_SUPPORTS_PARAMS_JSON_SCHEMA:
-        json_schema = dict(base_schema)
-        json_schema["additionalProperties"] = False
+    if not for_cookie and _SCHEMA_PROP_ORDER_KEY:
+        express_schema = dict(base_schema)
+        express_schema[_SCHEMA_PROP_ORDER_KEY] = ["content", "done"]
         return {
             "name": emit_tool_name,
             "description": desc,
-            "parameters_json_schema": json_schema,
+            "parameters": express_schema,
         }
     return {
         "name": emit_tool_name,
@@ -231,26 +280,28 @@ def build_sandbox_control_instruction(
     is_keep_turn: bool = False,
     has_callable_client_tools: bool = False,
 ) -> str:
-    """构建通用传输格式指令（含 0.13.1 防工具自检与防尾部重复填充约束）。"""
+    """构建通用传输格式指令（含双必填收敛、XML/HTML 标签与末尾状态栏闭合前置硬约束、防自检与防填充）。"""
     target_text = "only the new continuation text" if has_prefill else "the entire user-visible answer"
     if has_callable_client_tools:
         transport_head = (
             f"Transport format for this reply: put all user-visible text, if any, in exactly one call of {emit_tool_name}; "
-            f"its content string holds {target_text}, preserving all requested formatting, markup, language and sections. "
-            f"{emit_tool_name} only transports text and performs no external action. "
+            f"its content string holds {target_text} (preserving all requested formatting, code blocks, markup, language and sections), "
+            f"then set done to true. {emit_tool_name} only transports text and performs no external action. "
             f"Call the other tools whenever the task needs them, with or without {emit_tool_name}."
         )
     else:
         transport_head = (
             f"Transport format for this reply: call {emit_tool_name} exactly once. "
-            f"Put {target_text} in its content string, preserving all requested formatting, markup, language and sections. "
-            f"The function only transports text and performs no external action."
+            f"Put {target_text} in its content string (preserving all requested formatting, code blocks, markup, language and sections), "
+            f"then set done to true. The function only transports text and performs no external action."
         )
 
     transport_tail = (
         " This transport does not change the task. Do not add unsolicited commentary about this transport, "
-        "tool selection or serialization. Once the requested content is complete, end the call without repeating "
-        "finished content or adding filler. Preserve repetition explicitly requested by the task."
+        "tool selection or serialization. Every opened XML/HTML tag (</...>), code fence, and required trailing "
+        "status or attribute panel must be completely paired and closed inside content before closing the content "
+        "string and setting done to true; then end the call immediately without repeating finished content or adding filler. "
+        "Preserve repetition explicitly requested by the task."
     )
     transport_line = transport_head + transport_tail
 
@@ -265,6 +316,72 @@ def build_sandbox_control_instruction(
         return f"{cot_line}\n{transport_line}"
 
     return transport_line
+
+
+def supports_stream_fc_args(model_name: str, check_sdk: bool = True) -> bool:
+    """按 Google Vertex AI 官方规范判断模型与 SDK 是否支持 streamFunctionCallArguments。
+    官方文档明确：Gemini 3+ / 4+ 文本模型（含 3.5-flash-lite）均支持，唯独 gemini-3.1-flash-lite 与生图模型不支持；
+    且该参数仅可用于流式接口 streamGenerateContent，不可传入一元 generateContent。
+    """
+    if check_sdk and not _SDK_SUPPORTS_STREAM_FC_ARGS:
+        return False
+    prof = mc.get_profile(model_name or "")
+    return bool(prof.get("supports_stream_fc_args", False) and not prof.get("is_image", False))
+
+
+def strip_stream_fc_args_from_config(gen_config_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """返回剥离了 stream_function_call_arguments 的配置字典副本（供一元 generate_content 或不支持该特性的模型降级使用）。"""
+    if not isinstance(gen_config_dict, dict):
+        return gen_config_dict
+    tc = gen_config_dict.get("tool_config")
+    if not isinstance(tc, dict):
+        return gen_config_dict
+    fcc = tc.get("function_calling_config")
+    if not isinstance(fcc, dict) or (
+        "stream_function_call_arguments" not in fcc and "streamFunctionCallArguments" not in fcc
+    ):
+        return gen_config_dict
+    new_fcc = {
+        k: v
+        for k, v in fcc.items()
+        if k not in ("stream_function_call_arguments", "streamFunctionCallArguments")
+    }
+    new_tc = dict(tc)
+    new_tc["function_calling_config"] = new_fcc
+    new_cfg = dict(gen_config_dict)
+    new_cfg["tool_config"] = new_tc
+    return new_cfg
+
+
+def is_stream_fc_args_unsupported_error(err: Any) -> bool:
+    """识别上游返回的“不支持 stream_function_call_arguments”协议错误（用于无损剥离该标志重试，同时保留抗截断工具）。"""
+    s = f"{getattr(err, 'status', '')} {getattr(err, 'message', '')} {err}".lower()
+    has_field_hint = any(
+        k in s
+        for k in (
+            "stream_function_call_arguments",
+            "streamfunctioncallarguments",
+            "streaming function call",
+            "partial_args",
+            "partialargs",
+        )
+    )
+    if not has_field_hint:
+        return False
+    return any(
+        r in s
+        for r in (
+            "not supported",
+            "unsupported",
+            "unknown field",
+            "unknown name",
+            "unrecognized",
+            "invalid argument",
+            "invalid_argument",
+            "cannot",
+            "only supported",
+        )
+    )
 
 
 def inject_express_gen_config(
@@ -293,8 +410,8 @@ def inject_express_gen_config(
     fc_cfg: Dict[str, Any] = {"mode": "ANY"}
     if not spec.real_tool_names:
         fc_cfg["allowed_function_names"] = [spec.emit_tool_name]
-        if enable_stream_fc_args and _SDK_SUPPORTS_STREAM_FC_ARGS:
-            fc_cfg["stream_function_call_arguments"] = True
+    if enable_stream_fc_args and _SDK_SUPPORTS_STREAM_FC_ARGS:
+        fc_cfg["stream_function_call_arguments"] = True
 
     gen_config_dict["tool_config"] = {"function_calling_config": fc_cfg}
 
@@ -948,14 +1065,26 @@ def analyze_synthetic_tail(
         stripped_u = unit.strip()
         if stripped_u.startswith("</") and stripped_u.endswith(">"):
             continue
+        # 若重复片段中包含已合法配对闭合的 HTML/XML 标签（如多层状态栏闭合 </div></section>），予以周期裁剪豁免
+        if any(metas[k].paired_close_tag for k in range(curr, n)):
+            continue
 
         is_table_row_seg = ("|" in unit and "\n" not in unit)
-        min_total_len = 360 if is_table_row_seg else 120
-        min_reps = 16 if is_table_row_seg else 10
+        has_unclosed_container = any(v > 0 for v in end_lex.html_open_counts.values())
+        if is_table_row_seg:
+            min_total_len = 360
+            min_reps = 16
+        elif not at_eof and has_unclosed_container:
+            # 处于未闭合的 XML/HTML 容器标签（如 <status> / <affinity> 多角色状态栏）内部时，放宽流中普通重复阈值防误伤
+            min_total_len = 280
+            min_reps = 18
+        else:
+            min_total_len = 120
+            min_reps = 10
 
         if repeats >= min_reps and total_rep_chars >= min_total_len:
             best_cut = curr if best_cut is None else min(best_cut, curr)
-        elif not at_eof and repeats >= 4 and total_rep_chars >= 36:
+        elif not at_eof and repeats >= (6 if has_unclosed_container else 4) and total_rep_chars >= (64 if has_unclosed_container else 36):
             suspect_hold = True
 
     if best_cut is not None:
@@ -1035,8 +1164,12 @@ def _unwrap_nested_json_if_needed(text: str, emit_tool_name: str = DEFAULT_SYNTH
             parsed = json.loads(s)
             if isinstance(parsed, dict) and parsed:
                 keys = set(parsed.keys())
-                # 情况 1: 纯单键 {"content": "..."} 双重序列化
-                if keys == {"content"} and isinstance(parsed.get("content"), str) and parsed["content"]:
+                # 情况 1: 纯单键 {"content": "..."} 或双键 {"content": "...", "done": true} 双重序列化
+                if (
+                    keys in ({"content"}, {"content", "done"})
+                    and isinstance(parsed.get("content"), str)
+                    and parsed["content"]
+                ):
                     return parsed["content"]
                 # 情况 2: 显式携带合成工具名的自包装对象 {"name": "compose_reply", "arguments": ...}
                 p_name = str(parsed.get("name") or parsed.get("tool") or "").strip()
@@ -1098,3 +1231,10 @@ def is_content_json_path(path_tokens: List[Any], raw_path: str = "") -> bool:
         return str(path_tokens[0]) in CONTENT_KEYS
     low = (raw_path or "").lower()
     return any(k in low for k in CONTENT_KEYS)
+
+
+def is_done_json_path(path_tokens: List[Any], raw_path: str = "") -> bool:
+    if path_tokens:
+        return str(path_tokens[0]).lower() in ("done", "is_finished")
+    low = (raw_path or "").strip().lower()
+    return low in ("$.done", ".done", "done", "$.is_finished", ".is_finished", "is_finished")

@@ -51,6 +51,7 @@ from synthetic_wrapper import (
     create_sandbox_spec,
     extract_synthetic_content,
     make_bad_woman_response_id,
+    supports_stream_fc_args,
 )
 
 from cookie_auth import (
@@ -139,7 +140,7 @@ _THINKING_RUNAWAY_HINT = (
     "（可用“保存为该模型专属”只对本模型生效），即忽略前端强度、压到 minimal 并剥离原生思考。"
 )
 _NO_BODY_HINT = (
-    "可能被安全策略拦截或接口行为变化；原始响应样本已写入运行日志，可到大盘“运行日志”页查看。"
+    "可能被安全策略拦截或接口行为变化。开启出站调试时，可在运行日志查看响应样本。"
 )
 
 
@@ -413,7 +414,9 @@ def _cookie_ui_schema(schema: Any) -> Any:
         out["type"] = _SCHEMA_TYPES.get(str(raw_type).lower(), str(raw_type).upper())
 
     for key, value in schema.items():
-        if key == "type":
+        if key in ("type", "$schema"):
+            continue
+        if key == "additionalProperties" and isinstance(value, bool):
             continue
         if key == "properties" and isinstance(value, dict):
             out[key] = [{"key": name, "value": _cookie_ui_schema(child)}
@@ -474,9 +477,14 @@ def _build_tool_config(tool_choice: Any, function_names: list[str]) -> Optional[
             mode, allowed = "AUTO", None
     elif isinstance(tool_choice, dict):
         name = _normalized_tool_name(tool_choice)
-        mode = "ANY"
-        allowed = None if (name and _is_builtin_search_name(name)) else (
-            [name] if name else (function_names or None))
+        if name and _is_builtin_search_name(name):
+            mode, allowed = "ANY", None
+        elif name and name in function_names:
+            mode, allowed = "ANY", [name]
+        elif name:
+            mode, allowed = "AUTO", None
+        else:
+            mode, allowed = "ANY", (function_names or None)
     else:
         mode, allowed = "AUTO", None
 
@@ -484,6 +492,22 @@ def _build_tool_config(tool_choice: Any, function_names: list[str]) -> Optional[
     if allowed:
         config["allowedFunctionNames"] = allowed
     return {"functionCallingConfig": config}
+
+
+def _stream_fc_args_error(error_msg: str) -> bool:
+    lower = (error_msg or "").lower()
+    stream_terms = (
+        "streamfunctioncallarguments",
+        "stream_function_call_arguments",
+        "streaming function call",
+        "partialargs",
+        "partial_args",
+    )
+    reject_terms = (
+        "unsupported", "not supported", "unknown field", "unknown name", "unrecognized",
+        "invalid argument", "invalid value", "cannot use", "not enabled", "only supported",
+    )
+    return any(term in lower for term in stream_terms) and any(term in lower for term in reject_terms)
 
 
 def _native_tool_error(error_msg: str) -> bool:
@@ -528,7 +552,7 @@ def _openai_tool_call(response_id: str, call_index: int, call: dict) -> dict:
     elif call_index > 0:
         signature_store.put_unsigned_follower(call_id)
     else:
-        signature_store.put_unknown(call_id)
+        signature_store.put_no_thought(call_id)
     payload = {
         "id": call_id,
         "type": "function",
@@ -624,6 +648,7 @@ def _convert_messages_to_contents(
     if native_tools:
         messages = sanitize_orphan_tool_turns(messages or [])
     require_sig = _requires_signature(model_name)
+    tool_sig_fallback_cnt = [0]
     call_names = {}
     for message in messages or []:
         for tc in (getattr(message, "tool_calls", None) or []):
@@ -676,9 +701,10 @@ def _convert_messages_to_contents(
                 explicit_sig, _ = signature_from_extra(tc)
                 _, signature = resolve_tool_call_signature(
                     str((tc or {}).get("id") or ""),
-                    require_signature=require_sig and tool_index == 0,
+                    require_signature=(require_sig and tool_index == 0),
                     explicit_signature=explicit_sig,
                     explicit_unsigned=tool_index > 0,
+                    fallback_counter=tool_sig_fallback_cnt,
                 )
                 part = {"functionCall": {
                     "name": str(fn.get("name") or "unknown"),
@@ -718,17 +744,17 @@ def _convert_messages_to_contents(
                     elif item.get("type") == "ordinary" and isinstance(idx, int) and 0 <= idx < len(ordinary_parts):
                         parts.append(ordinary_parts[idx])
                         used_ordinary.add(idx)
-                parts.extend(p for i, p in enumerate(call_parts) if i not in used_calls)
                 parts.extend(p for i, p in enumerate(ordinary_parts) if i not in used_ordinary)
-                seen_prior_sig = False
-                for p_ord in parts:
-                    if "functionCall" in p_ord:
-                        if seen_prior_sig and "thoughtSignature" in p_ord:
-                            p_ord.pop("thoughtSignature", None)
-                    elif p_ord.get("thoughtSignature"):
-                        seen_prior_sig = True
+                parts.extend(p for i, p in enumerate(call_parts) if i not in used_calls)
             else:
-                parts = call_parts + ordinary_parts
+                # 严格遵守 Gemini 生成因果拓扑：先输出思考/正文 (ordinary_parts)，最后发起函数调用 (call_parts)！
+                parts = ordinary_parts + call_parts
+
+            has_signed_fc = any("functionCall" in p_chk and p_chk.get("thoughtSignature") for p_chk in parts)
+            if has_signed_fc:
+                for p_ord in parts:
+                    if "functionCall" not in p_ord and not _is_thought_part(p_ord) and "inlineData" not in p_ord:
+                        p_ord.pop("thoughtSignature", None)
             for p in parts:
                 if "inlineData" in p and "thoughtSignature" not in p:
                     b64_str = p["inlineData"].get("data", "")
@@ -779,7 +805,8 @@ def _convert_messages_to_contents(
             previous_fr = bool(merged[-1]["parts"]) and all(
                 "functionResponse" in p for p in merged[-1]["parts"])
             current_fr = bool(c["parts"]) and all("functionResponse" in p for p in c["parts"])
-            if previous_fr != current_fr:
+            previous_has_fc = any("functionCall" in p for p in (merged[-1]["parts"] or []))
+            if previous_fr != current_fr or previous_has_fc:
                 merged.append(c)
                 continue
             if not (previous_fr and current_fr):
@@ -787,6 +814,9 @@ def _convert_messages_to_contents(
             merged[-1]["parts"].extend(c["parts"])
         else:
             merged.append(c)
+
+    if tool_sig_fallback_cnt[0] > 0:
+        print(f"ℹ️ [工具历史] 已为历史记录中 {tool_sig_fallback_cnt[0]} 处旧工具调用自动补全官方免校验哨兵（请求不受影响）。")
 
     system_text = "\n".join(t for t in system_parts if t) if system_parts else None
     return merged, system_text
@@ -800,6 +830,7 @@ async def build_batch_graphql_body_async(
     force_search: bool = False,
     native_tools: bool = True,
     sandbox_spec: Optional[SyntheticSandboxSpec] = None,
+    enable_stream_fc_args: bool = False,
 ) -> dict:
     return await asyncio.to_thread(
         _build_batch_graphql_body,
@@ -810,6 +841,7 @@ async def build_batch_graphql_body_async(
         force_search,
         native_tools,
         sandbox_spec,
+        enable_stream_fc_args,
     )
 
 
@@ -821,6 +853,7 @@ def _build_batch_graphql_body(
     force_search: bool = False,
     native_tools: bool = True,
     sandbox_spec: Optional[SyntheticSandboxSpec] = None,
+    enable_stream_fc_args: bool = False,
 ) -> dict:
     contents, system_text = _convert_messages_to_contents(
         request.messages, model_name=model_name, native_tools=native_tools
@@ -863,15 +896,11 @@ def _build_batch_graphql_body(
             if mv is None:
                 mv = settings.get("default_max_tokens")
             if mv is not None:
-                if re.search(r"(?:^|/)gemini-4-", (model_name or "").lower()):
-                    _fake_on = bool(app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED))
-                    _is_real_stream = bool(request.stream and not _fake_on and not profile["is_image"])
-                    _g4_cap = 65536 if _is_real_stream else 32768
-                    try:
-                        mv = min(int(mv), _g4_cap)
-                    except (TypeError, ValueError):
-                        pass
-                gen_config["maxOutputTokens"] = mv
+                _fake_on_c = bool(app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED))
+                _is_real_stream_c = bool(getattr(request, "stream", False) and not _fake_on_c)
+                _clamped_mv = mc.clamp_max_output_tokens(model_name or "", mv, is_real_stream=_is_real_stream_c)
+                if _clamped_mv is not None:
+                    gen_config["maxOutputTokens"] = _clamped_mv
 
         thinking_config = _build_thinking_config(model_name, request, prefill_active=prefill_active)
         if thinking_config:
@@ -942,6 +971,8 @@ def _build_batch_graphql_body(
         fc_cfg: Dict[str, Any] = {"mode": "ANY"}
         if not sandbox_spec.real_tool_names:
             fc_cfg["allowedFunctionNames"] = [sandbox_spec.emit_tool_name]
+        if enable_stream_fc_args and supports_stream_fc_args(model_name, check_sdk=False):
+            fc_cfg["streamFunctionCallArguments"] = True
         variables["tools"] = [{"functionDeclarations": base_decls}]
         variables["toolConfig"] = {
             "functionCallingConfig": fc_cfg,
@@ -949,6 +980,11 @@ def _build_batch_graphql_body(
     elif selected_declarations:
         variables["tools"] = [{"functionDeclarations": selected_declarations}]
         function_names = [item["name"] for item in selected_declarations]
+        variables["toolConfig"] = _build_tool_config(request.tool_choice, function_names)
+    elif tools_disabled and declarations:
+        # 即使 tool_choice=none，历史若含工具轮次仍需保留声明并配合 mode=NONE 禁用本轮调用
+        variables["tools"] = [{"functionDeclarations": declarations}]
+        function_names = [item["name"] for item in declarations]
         variables["toolConfig"] = _build_tool_config(request.tool_choice, function_names)
     elif use_google_search:
         variables["tools"] = [{"googleSearch": {}}]
@@ -1019,7 +1055,7 @@ _FINISH_FILTERED = {"SAFETY", "PROHIBITED_CONTENT", "RECITATION", "BLOCKLIST", "
 
 def _map_finish_reason(raw: str | None) -> str:
     r = (raw or "").upper()
-    if r == "MAX_TOKENS":
+    if r in ("MAX_TOKENS", "MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE", "UNEXPECTED_TOOL_CALL"):
         return "length"
     if r in _FINISH_FILTERED:
         return "content_filter"
@@ -1078,6 +1114,11 @@ def _extract_from_results(obj: dict):
     if "error" in obj:
         yield ("error", obj["error"])
         return
+    if isinstance(obj.get("errors"), list) and obj["errors"]:
+        for top_err in obj["errors"]:
+            yield ("error", top_err)
+        if not obj.get("results"):
+            return
 
     results = obj.get("results", [])
     for result in results:
@@ -1168,27 +1209,77 @@ def _extract_from_results(obj: dict):
 
 # ========== token 用量映射 ==========
 
-def _map_usage(usage_meta: dict | None) -> dict:
+def _extract_studio_usage_detail(usage_meta: dict | None) -> tuple[int, int, int, int]:
+    """提取 Studio(Cookie) 通道返回的 (输入Tokens, 思考Tokens, 正文Tokens, 总Tokens)。"""
     usage_meta = usage_meta or {}
     p = int(usage_meta.get("promptTokenCount", 0) or 0)
-    c = int(usage_meta.get("candidatesTokenCount", 0) or 0)
-    t = int(usage_meta.get("totalTokenCount", p + c) or (p + c))
-    return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": t}
+    out_c = int(usage_meta.get("candidatesTokenCount", 0) or 0)
+    raw_th = usage_meta.get("thoughtsTokenCount")
+    tool_p = int(usage_meta.get("toolUsePromptTokenCount", 0) or 0)
+    raw_tot = int(usage_meta.get("totalTokenCount", 0) or 0)
+    if raw_th is not None:
+        th = int(raw_th or 0)
+    elif raw_tot > (p + out_c + tool_p):
+        th = raw_tot - p - out_c - tool_p
+    else:
+        th = 0
+    comp = out_c + th
+    t = raw_tot or (p + comp)
+    return p, th, out_c, t
+
+
+def _map_usage(usage_meta: dict | None) -> dict:
+    p, th, out_c, t = _extract_studio_usage_detail(usage_meta)
+    comp = out_c + th
+    res: dict = {"prompt_tokens": p, "completion_tokens": comp, "total_tokens": t}
+    if th > 0:
+        res["completion_tokens_details"] = {"reasoning_tokens": th}
+    return res
 
 
 def _record_studio_usage(usage_meta: dict | None) -> dict:
     """将 Studio(Cookie) 通道返回的 usageMetadata 计入全局算力统计（无 token 时仅计成功次数）。"""
-    usage = _map_usage(usage_meta)
-    p_tk, c_tk, t_tk = usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"]
-    if p_tk > 0 or c_tk > 0:
-        stats.add_tokens(p_tk, c_tk)
-        print(f"💰 [Studio 算力统计] 提示词: {p_tk} | 思考与生成: {c_tk} | 总计: {t_tk} Tokens")
+    p_tk, th_tk, out_tk, t_tk = _extract_studio_usage_detail(usage_meta)
+    comp_tk = th_tk + out_tk
+    if p_tk > 0 or comp_tk > 0:
+        stats.add_tokens(p_tk, comp_tk)
+        print(f"💰 [Studio 算力统计] 输入: {p_tk} | 思考: {th_tk} | 正文: {out_tk} | 总计: {t_tk} Tokens")
     else:
         stats.add_success()
-    return usage
+    return _map_usage(usage_meta)
 
 
 # ========== OpenAI SSE 格式化 ==========
+
+def _append_merged_ordinary_meta(
+    ordinary_list: list,
+    order_list: list,
+    metadata: dict,
+) -> int:
+    """合并相邻同类型（text / thought）普通增量块，消除流式上千碎字典膨胀，并仅在收尾时发出唯一一次。"""
+    kind = metadata.get("kind")
+    if (
+        ordinary_list
+        and order_list
+        and order_list[-1].get("type") == "ordinary"
+        and order_list[-1].get("index") == len(ordinary_list) - 1
+        and kind in ("text", "thought")
+        and ordinary_list[-1].get("kind") == kind
+        and not (ordinary_list[-1].get("thought_signature") and metadata.get("thought_signature"))
+    ):
+        prev = ordinary_list[-1]
+        add_txt = metadata.get("text") or ""
+        if add_txt:
+            prev["text"] = (prev.get("text") or "") + add_txt
+        if metadata.get("thought_signature") and not prev.get("thought_signature"):
+            prev["thought_signature"] = metadata["thought_signature"]
+        return len(ordinary_list) - 1
+
+    idx = len(ordinary_list)
+    ordinary_list.append(dict(metadata))
+    order_list.append({"type": "ordinary", "index": idx})
+    return idx
+
 
 def _make_openai_chunk(
     response_id: str,
@@ -1224,6 +1315,12 @@ def _make_openai_chunk(
         }]
     }
     return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+
+
+def _make_stream_error(code: int, message: str) -> str:
+    from api_helpers import create_openai_error_response
+    error = create_openai_error_response(code, message[:2000], "upstream_error")
+    return f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
 
 
 def _sse_heartbeat() -> str:
@@ -1287,6 +1384,9 @@ async def _execute_stream_request_generator_once(
                     yield "cookie_error", formatted_err + hint
                     return
 
+                if _stream_fc_args_error(clean_msg):
+                    yield "stream_fc_args_unsupported", formatted_err
+                    return
                 if _native_tool_error(clean_msg):
                     yield "native_tool_unsupported", formatted_err
                     return
@@ -1310,6 +1410,9 @@ async def _execute_stream_request_generator_once(
                         diag = _diagnose_studio_error(clean_msg, 200)
                         formatted_err = f"{diag} — {clean_msg}"
 
+                        if _stream_fc_args_error(clean_msg) and not has_content:
+                            yield "stream_fc_args_unsupported", formatted_err
+                            return
                         if _native_tool_error(clean_msg) and not has_content:
                             yield "native_tool_unsupported", formatted_err
                             return
@@ -1339,6 +1442,29 @@ async def _execute_stream_request_generator_once(
             yield "api_error_text", f"连接中断 ({err_msg})"
 
 
+def _strip_stream_fc_args_in_graphql_body(body: dict) -> Optional[dict]:
+    """剥离 batchGraphql 请求体中的 streamFunctionCallArguments（供模型或接口不支持分片参数时无损保留 compose_reply 重试）。"""
+    if not isinstance(body, dict):
+        return None
+    vars_dict = body.get("variables")
+    if not isinstance(vars_dict, dict):
+        return None
+    tc = vars_dict.get("toolConfig")
+    if not isinstance(tc, dict):
+        return None
+    fcc = tc.get("functionCallingConfig")
+    if not isinstance(fcc, dict) or "streamFunctionCallArguments" not in fcc:
+        return None
+    new_fcc = {k: v for k, v in fcc.items() if k != "streamFunctionCallArguments"}
+    new_tc = dict(tc)
+    new_tc["functionCallingConfig"] = new_fcc
+    new_vars = dict(vars_dict)
+    new_vars["toolConfig"] = new_tc
+    new_body = dict(body)
+    new_body["variables"] = new_vars
+    return new_body
+
+
 async def _execute_stream_request_generator(
     client: httpx.AsyncClient,
     headers: dict,
@@ -1347,22 +1473,42 @@ async def _execute_stream_request_generator(
     fallback_body: Any = None,
     fallback_state: Optional[dict] = None,
 ) -> AsyncGenerator[tuple[str, Any], None]:
-    async for status, data in _execute_stream_request_generator_once(client, headers, body, sampler):
-        if status != "native_tool_unsupported":
+    active_body = body
+    for _step in range(3):
+        retry_mode = None
+        last_err_data = None
+        async for status, data in _execute_stream_request_generator_once(client, headers, active_body, sampler):
+            if status == "stream_fc_args_unsupported":
+                stripped = _strip_stream_fc_args_in_graphql_body(active_body)
+                if stripped is not None:
+                    print("⚠️ [Studio 抗截断兼容] 上游不支持 streamFunctionCallArguments，已自动剥离分片参数标志并保持 compose_reply 重试。")
+                    active_body = stripped
+                    retry_mode = "stripped_sfc"
+                    break
+                status = "native_tool_unsupported"
+            if status == "native_tool_unsupported":
+                last_err_data = data
+                retry_mode = "fallback_no_tools"
+                break
             yield status, data
+
+        if retry_mode == "stripped_sfc":
             continue
-        if fallback_body is None:
-            yield "fatal_error", data
+        if retry_mode == "fallback_no_tools":
+            if fallback_body is None:
+                yield "fatal_error", last_err_data
+                return
+            if fallback_state is not None:
+                fallback_state["latched"] = True
+            resolved_fallback = fallback_body() if callable(fallback_body) else fallback_body
+            if hasattr(resolved_fallback, "__await__"):
+                resolved_fallback = await resolved_fallback
+            print("⚠️ [Studio] 当前模型/协议拒绝原生函数 Schema；本次及后续重试固定降级为文本工具观测。")
+            async for fallback_status, fallback_data in _execute_stream_request_generator_once(
+                client, headers, resolved_fallback, sampler
+            ):
+                yield fallback_status, fallback_data
             return
-        if fallback_state is not None:
-            fallback_state["latched"] = True
-        resolved_fallback = fallback_body() if callable(fallback_body) else fallback_body
-        if hasattr(resolved_fallback, "__await__"):
-            resolved_fallback = await resolved_fallback
-        print("⚠️ [Studio] 当前模型/协议拒绝原生函数 Schema；本次及后续重试固定降级为文本工具观测。")
-        async for fallback_status, fallback_data in _execute_stream_request_generator_once(
-                client, headers, resolved_fallback, sampler):
-            yield fallback_status, fallback_data
         return
 
 
@@ -1371,139 +1517,174 @@ async def _collect_full_response_once(
     fastapi_request, prefill_active: bool = False,
     force_search: bool = False, strip_thoughts: bool = False,
     sandbox_spec: Optional[SyntheticSandboxSpec] = None,
+    fallback_body: Any = None,
 ) -> dict:
-    """单次取回 batchGraphql 完整响应（供假流式与生图使用，重试交由外层统一调度器）。"""
+    """流式取回 batchGraphql 完整响应（供假流式与生图使用）：
+    采用 client.stream 边收边喂给 FunctionCallStreamAssembler，遇到闭合死循环时毫秒级主动断流止损，
+    且即便撞上 max_output_tokens 未闭合外层 JSON，也能完整保住已流式接收的全部正文。
+    """
     if await fastapi_request.is_disconnected():
         return {"kind": "cancelled", "message": "客户端已断开连接。"}
     try:
-        body = await build_batch_graphql_body_async(
-            project_id, base_model_name, request_obj,
-            prefill_active=prefill_active, force_search=force_search,
-            sandbox_spec=sandbox_spec,
-        )
-        req_headers = build_headers(_get_cookie_string()) or headers
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            response = await client.post(BATCH_GRAPHQL_URL, headers=req_headers, json=body)
-
-        if response.status_code != 200:
-            clean_msg = _extract_clean_error_message(response.text)
-            diag = _diagnose_studio_error(clean_msg, response.status_code)
-            is_auth = (
-                response.status_code in (401, 403)
-                or _is_cookie_expired_error(clean_msg)
-                or _is_project_error(clean_msg)
+        async def _collect_full_response_once_impl() -> dict:
+            if await fastapi_request.is_disconnected():
+                return {"kind": "cancelled", "message": "客户端已断开连接。"}
+            body = await build_batch_graphql_body_async(
+                project_id, base_model_name, request_obj,
+                prefill_active=prefill_active, force_search=force_search,
+                sandbox_spec=sandbox_spec, enable_stream_fc_args=False,
             )
-            hint = _get_auth_or_project_hint(clean_msg, response.status_code) if is_auth else ""
-            is_ret = (not is_auth) and (
-                response.status_code in (429, 500, 502, 503, 504) or _is_retryable_error(clean_msg)
-            )
-            return {
-                "kind": "cookie_error" if is_auth else ("retryable_error" if is_ret else "fatal_error"),
-                "status_code": response.status_code,
-                "message": f"HTTP {response.status_code}（{diag}）：{clean_msg}{hint}",
-            }
+            req_headers = build_headers(_get_cookie_string()) or headers
+            fb_latched = False
+            post_t0 = time.monotonic()
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                response = await client.post(BATCH_GRAPHQL_URL, headers=req_headers, json=body)
+                if (sandbox_spec and sandbox_spec.enabled or fallback_body is not None) and _native_tool_error_response(
+                    response.status_code, response.text
+                ) and fallback_body is not None:
+                    fb_latched = True
+                    resolved_fb = fallback_body() if callable(fallback_body) else fallback_body
+                    if hasattr(resolved_fb, "__await__"):
+                        resolved_fb = await resolved_fb
+                    print("⚠️ [Studio] 当前模型/协议拒绝原生函数 Schema；已自动剥离控制指令并降级为纯文本观测。")
+                    post_t0 = time.monotonic()
+                    response = await client.post(BATCH_GRAPHQL_URL, headers=req_headers, json=resolved_fb)
+            post_elapsed = max(0.0, time.monotonic() - post_t0)
 
-        full_text, reasoning_text, retry_error, fatal_error, auth_error, usage_meta = "", "", None, None, None, None
-        finish_raw, blocked_msg = None, None
-        safety_html = ""
-        sampler = _RawSampler()
-        synth_tool_name = sandbox_spec.emit_tool_name if (sandbox_spec and sandbox_spec.enabled) else ""
-        synth_prefill = sandbox_spec.prefill_text if sandbox_spec else ""
-        fc_assembler = FunctionCallStreamAssembler(
-            synthetic_tool_name=synth_tool_name, prefill_text=synth_prefill
-        )
-        synth_text = ""
-
-        class _F:
-            def __init__(self, t):
-                self._t = t
-            async def aiter_text(self):
-                yield self._t
-
-        pending_img_bytes: list[bytes] = []
-        async for obj in _iter_json_objects(_F(response.text)):
-            sampler.add(obj)
-            for et, data in _extract_from_results(obj):
-                if et == "text":
-                    full_text += data
-                elif et == "thought":
-                    reasoning_text += data
-                elif et == "image":
-                    img_md = data["markdown"] if isinstance(data, dict) else str(data)
-                    img_b = data.get("raw_bytes", b"") if isinstance(data, dict) else b""
-                    if img_b:
-                        pending_img_bytes.append(img_b)
-                    full_text += img_md
-                elif et == "thought_signature":
-                    sig_b = _signature_bytes_from_wire(data.get("value"))
-                    if sig_b and pending_img_bytes:
-                        for ib in pending_img_bytes:
-                            if not image_signature_store.get(ib):
-                                image_signature_store.put(ib, sig_b)
-                elif et == "function_call":
-                    _, s_delta, _ = fc_assembler.feed_with_synthetic(data)
-                    if s_delta:
-                        synth_text += s_delta
-                elif et == "finish":
-                    finish_raw = data
-                elif et == "safety":
-                    safety_html = _safety_html_if_enabled(data)
-                elif et == "blocked":
-                    blocked_msg = data
-                elif et == "usage":
-                    usage_meta = data
-                elif et == "error":
-                    clean_em = _extract_clean_error_message(data)
-                    diag = _diagnose_studio_error(clean_em, 200)
-                    if (_is_cookie_expired_error(clean_em) or _is_project_error(clean_em)) and not full_text.strip():
-                        hint = _get_auth_or_project_hint(clean_em, 200)
-                        auth_error = f"{diag} — {clean_em}{hint}"
-                        break
-                    if _is_retryable_error(clean_em) and not full_text.strip():
-                        retry_error = f"{diag} — {clean_em}"
-                        break
-                    fatal_error = f"{diag} — {clean_em}"
-
-        tail_text = fc_assembler.flush_synthetic_tail()
-        if tail_text:
-            synth_text += tail_text
-        for c_item in fc_assembler.flush():
-            if synth_tool_name and c_item.get("name") == synth_tool_name:
-                synth_text += extract_synthetic_content(
-                    c_item.get("args"), emit_tool_name=synth_tool_name, prefill_text=synth_prefill
+            if response.status_code != 200:
+                clean_msg = _extract_clean_error_message(response.text)
+                diag = _diagnose_studio_error(clean_msg, response.status_code)
+                is_auth = (
+                    response.status_code in (401, 403)
+                    or _is_cookie_expired_error(clean_msg)
+                    or _is_project_error(clean_msg)
                 )
-        if synth_text:
-            full_text = synth_text
+                hint = _get_auth_or_project_hint(clean_msg, response.status_code) if is_auth else ""
+                is_ret = (not is_auth) and (
+                    response.status_code in (429, 500, 502, 503, 504) or _is_retryable_error(clean_msg)
+                )
+                return {
+                    "kind": "cookie_error" if is_auth else ("retryable_error" if is_ret else "fatal_error"),
+                    "status_code": response.status_code,
+                    "message": f"HTTP {response.status_code}（{diag}）：{clean_msg}{hint}",
+                }
 
-        if auth_error and not full_text.strip():
-            return {"kind": "cookie_error", "status_code": 403, "message": auth_error}
-        if retry_error and not full_text.strip():
-            return {"kind": "retryable_error", "status_code": 503, "message": retry_error}
-        if fatal_error and not full_text.strip():
-            return {"kind": "fatal_error", "status_code": 400, "message": fatal_error}
+            full_text, reasoning_text, retry_error, fatal_error, auth_error, usage_meta = "", "", None, None, None, None
+            finish_raw, blocked_msg = None, None
+            safety_html = ""
+            sampler = _RawSampler()
+            synth_tool_name = (
+                sandbox_spec.emit_tool_name
+                if (sandbox_spec and sandbox_spec.enabled and not fb_latched)
+                else ""
+            )
+            synth_prefill = sandbox_spec.prefill_text if sandbox_spec else ""
+            fc_assembler = FunctionCallStreamAssembler(
+                synthetic_tool_name=synth_tool_name, prefill_text=synth_prefill
+            )
+            synth_text = ""
 
-        if not full_text.strip():
-            detail = f"finishReason={finish_raw or '无'}"
-            if blocked_msg:
-                detail += f"；promptFeedback 拦截：{blocked_msg}"
-            print(f"🔎 [Studio 诊断] 模型={base_model_name} 假流式无正文（{detail}）。原始响应样本：\n{sampler.dump()}")
-            is_synth_retry = bool(synth_tool_name and not blocked_msg)
+            class _F:
+                def __init__(self, t):
+                    self._t = t
+                async def aiter_text(self):
+                    yield self._t
+
+            pending_img_bytes: list[bytes] = []
+            async for obj in _iter_json_objects(_F(response.text)):
+                sampler.add(obj)
+                for et, data in _extract_from_results(obj):
+                    if et == "text":
+                        if fc_assembler.synthetic_hit:
+                            continue
+                        full_text += data
+                    elif et == "thought":
+                        reasoning_text += data
+                    elif et == "image":
+                        img_md = data["markdown"] if isinstance(data, dict) else str(data)
+                        img_b = data.get("raw_bytes", b"") if isinstance(data, dict) else b""
+                        if img_b:
+                            pending_img_bytes.append(img_b)
+                        full_text += img_md
+                    elif et == "thought_signature":
+                        sig_b = _signature_bytes_from_wire(data.get("value"))
+                        if sig_b:
+                            fc_assembler.note_turn_signature(sig_b)
+                        if sig_b and pending_img_bytes:
+                            for ib in pending_img_bytes:
+                                if not image_signature_store.get(ib):
+                                    image_signature_store.put(ib, sig_b)
+                    elif et == "function_call":
+                        _, s_delta, _ = fc_assembler.feed_with_synthetic(
+                            data, thought_signature=_signature_bytes_from_wire(data.get("thought_signature")),
+                        )
+                        if s_delta:
+                            synth_text += s_delta
+                    elif et == "finish":
+                        finish_raw = data
+                    elif et == "safety":
+                        safety_html = _safety_html_if_enabled(data)
+                    elif et == "blocked":
+                        blocked_msg = data
+                    elif et == "usage":
+                        usage_meta = data
+                    elif et == "error":
+                        clean_em = _extract_clean_error_message(data)
+                        diag = _diagnose_studio_error(clean_em, 200)
+                        if (_is_cookie_expired_error(clean_em) or _is_project_error(clean_em)) and not full_text.strip() and not synth_text.strip():
+                            hint = _get_auth_or_project_hint(clean_em, 200)
+                            auth_error = f"{diag} — {clean_em}{hint}"
+                            break
+                        if _is_retryable_error(clean_em) and not full_text.strip() and not synth_text.strip():
+                            retry_error = f"{diag} — {clean_em}"
+                            break
+                        fatal_error = f"{diag} — {clean_em}"
+
+            tail_text = fc_assembler.flush_synthetic_tail()
+            if tail_text:
+                synth_text += tail_text
+            for c_item in fc_assembler.flush():
+                if synth_tool_name and c_item.get("name") == synth_tool_name:
+                    synth_text += extract_synthetic_content(
+                        c_item.get("args"), emit_tool_name=synth_tool_name, prefill_text=synth_prefill
+                    )
+            if synth_text or fc_assembler.synthetic_hit:
+                full_text = synth_text
+
+            has_valid_body = bool(full_text.strip() or (synth_prefill and full_text))
+            if auth_error and not has_valid_body:
+                return {"kind": "cookie_error", "status_code": 403, "message": auth_error}
+            if retry_error and not has_valid_body:
+                return {"kind": "retryable_error", "status_code": 503, "message": retry_error}
+            if fatal_error and not has_valid_body:
+                return {"kind": "fatal_error", "status_code": 400, "message": fatal_error}
+
+            if not has_valid_body:
+                detail = f"finishReason={finish_raw or '无'}"
+                if blocked_msg:
+                    detail += f"；promptFeedback 拦截：{blocked_msg}"
+                print(f"🔎 [Studio 诊断] 模型={base_model_name} 假流式无正文（{detail}）。原始响应样本：\n{sampler.dump()}")
+                is_synth_retry = bool(synth_tool_name and not blocked_msg)
+                return {
+                    "kind": "retryable_error" if is_synth_retry else "fatal_error",
+                    "status_code": 400 if blocked_msg else 502,
+                    "message": f"上游未返回图片或正文（{detail}，{'将自动重试' if is_synth_retry else '不可重试'}）。",
+                }
+
+            if fatal_error:
+                full_text += f"\n\n[Studio 中途报错] {fatal_error}"
+
             return {
-                "kind": "retryable_error" if is_synth_retry else "empty_or_blocked",
-                "status_code": 400 if blocked_msg else 502,
-                "message": f"上游未返回图片或正文（{detail}，{'将自动重试' if is_synth_retry else '不可重试'}）。已在运行日志记录原始响应样本。",
+                "kind": "ok",
+                "full_text": full_text + safety_html,
+                "raw_body_len": len(full_text),
+                "unary_elapsed": post_elapsed,
+                "reasoning_text": "" if strip_thoughts else reasoning_text,
+                "finish_reason": _map_finish_reason(finish_raw),
+                "usage_meta": usage_meta,
             }
 
-        if fatal_error:
-            full_text += f"\n\n[Studio 中途报错] {fatal_error}"
-
-        return {
-            "kind": "ok",
-            "full_text": full_text + safety_html,
-            "reasoning_text": "" if strip_thoughts else reasoning_text,
-            "finish_reason": _map_finish_reason(finish_raw),
-            "usage_meta": usage_meta,
-        }
+        return await _collect_full_response_once_impl()
     except asyncio.CancelledError:
         raise
     except Exception as e:
@@ -1545,7 +1726,12 @@ class CookieProxyUpstream(BaseUpstream):
             )
         return True, cookie_str, project_id, headers, 200, ""
 
-    async def execute_once(self, orig_request_obj: OpenAIRequest, fastapi_request: Request):
+    async def execute_once(
+        self,
+        orig_request_obj: OpenAIRequest,
+        fastapi_request: Request,
+        telemetry: Optional[dict] = None,
+    ):
         """执行单次 Cookie 通道请求（失败抛出 CookieAttemptError 交由外层统一调度器决定重试或切换 Key）。"""
         validate_request_schemas(orig_request_obj)
 
@@ -1567,7 +1753,7 @@ class CookieProxyUpstream(BaseUpstream):
             if _low_m.endswith("-search"):
                 base_model_name = base_model_name[:-len("-search")]
                 continue
-            _m_th = re.search(r"-think-(?:minimal|low|medium|high|off|none)$", _low_m)
+            _m_th = re.search(r"-think-(?:minimal|low|medium|high|xhigh|off|none)$", _low_m)
             if _m_th:
                 base_model_name = base_model_name[:_m_th.start()]
                 continue
@@ -1610,10 +1796,6 @@ class CookieProxyUpstream(BaseUpstream):
 
         sandbox_spec.prefill_text = prefill_text or ""
         sandbox_spec.has_prefill = bool(prefill_active)
-        if sandbox_spec.enabled:
-            print(
-                f"🛡️ [抗截断] Studio(Cookie) 通道已启用工具传输 | 工具={sandbox_spec.emit_tool_name}"
-            )
 
         client_kwargs = {
             "timeout": httpx.Timeout(connect=30.0, read=600.0, write=30.0, pool=10.0),
@@ -1632,16 +1814,73 @@ class CookieProxyUpstream(BaseUpstream):
         debug_outbound = bool(app_state.get_setting("debug_outbound", False))
 
         _eff_settings = app_state.get_effective_settings(base_model_name)
-        _tk = mc.resolve_thinking(base_model_name, request_obj, _eff_settings, prefill_active=prefill_active)
+        _tk = mc.resolve_thinking(
+            request_obj.model or base_model_name, request_obj, _eff_settings,
+            prefill_active=prefill_active,
+        )
         strip_thoughts = bool(_tk.get("mode") and not _tk.get("include_thoughts", True))
 
         is_image = _profile["is_image"]
         fake_stream_enabled = bool(app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED))
+        if sandbox_spec.enabled and not is_image:
+            _ck_mode_lbl = (
+                "假流式"
+                if (is_stream and fake_stream_enabled and not native_custom_tools)
+                else ("流式·工具参数整包返回" if is_stream else "非流式")
+            )
+            print(
+                f"🛡️ [抗截断] Studio(Cookie) 通道已启用工具传输 | 工具={sandbox_spec.emit_tool_name}"
+                f" | 模式={_ck_mode_lbl}（Cookie私有协议无参数分片）"
+            )
+        _wants_search_flag = bool(
+            (force_builtin_search or _forced_search or model_display.lower().endswith("-search"))
+            and _profile.get("supports_search")
+        )
+        if telemetry is not None:
+            telemetry["is_cookie"] = True
+            telemetry["base_model"] = base_model_name
+            telemetry["sandbox"] = bool(sandbox_spec.enabled and not is_image)
+            telemetry["prefill"] = bool(prefill_active)
+            telemetry["search"] = _wants_search_flag
+            telemetry["thinking_resolved"] = _tk
+            telemetry["include_thoughts"] = not strip_thoughts
+            telemetry["is_image"] = bool(is_image)
+
+        async def _build_clean_fallback_body(latch_dict: Optional[dict] = None) -> dict:
+            """当模型/协议完全拒绝原生函数 Schema 降级为纯文本时，重新基于 orig_clean_msgs 构建请求体，
+            彻底剥离 compose_reply 控制指令，防止模型在无工具状态下把正文裸写成 JSON 字符串。"""
+            if latch_dict is not None:
+                latch_dict["latched"] = True
+            fb_req = request_obj
+            if sandbox_spec.enabled and orig_clean_msgs is not None:
+                fb_msgs = orig_clean_msgs
+                if _prefill_mode != "off":
+                    _clean_fb_msgs, _, _ = apply_prefill_compat(
+                        orig_clean_msgs,
+                        _prefill_mode,
+                        allow_model_last=not _profile["requires_user_last_turn"],
+                        instruction_template=_prefill_tpl(_inj_settings.get("prefill_instruction", ""), _profile["is_image"]),
+                        cot_guard=bool(_inj_settings.get("prefill_cot_guard", True)) and not _profile["is_image"],
+                        synthetic_tool_name="",
+                        has_callable_client_tools=False,
+                    )
+                    fb_msgs = _clean_fb_msgs
+                fb_req = request_obj.model_copy(update={"messages": fb_msgs})
+            return await build_batch_graphql_body_async(
+                project_id, base_model_name, fb_req,
+                prefill_active=prefill_active, force_search=force_builtin_search,
+                native_tools=False, sandbox_spec=None, enable_stream_fc_args=False,
+            )
 
         # ---------- 1. 假流式（生图或开启假流式） ----------
         if is_stream and (is_image or (fake_stream_enabled and not native_custom_tools)):
+            if telemetry is not None:
+                telemetry["is_unary"] = True
+                telemetry["mode_label"] = "🖼️ 生图假流" if is_image else "💓 假流式"
             async def studio_fake_stream_once():
                 if await fastapi_request.is_disconnected():
+                    if telemetry is not None:
+                        telemetry["cancelled"] = True
                     return
                 try:
                     hb_interval = float(app_state.get_setting(
@@ -1650,12 +1889,17 @@ class CookieProxyUpstream(BaseUpstream):
                     hb_interval = 1.0
                 hb_interval = max(0.5, hb_interval)
 
+                fake_fb = (
+                    (lambda: _build_clean_fallback_body())
+                    if (native_custom_tools or sandbox_spec.enabled)
+                    else None
+                )
                 collect_task = asyncio.create_task(
                     _collect_full_response_once(
                         project_id, base_model_name, request_obj, headers, client_kwargs,
                         fastapi_request, prefill_active=prefill_active,
                         force_search=force_builtin_search, strip_thoughts=strip_thoughts,
-                        sandbox_spec=sandbox_spec,
+                        sandbox_spec=sandbox_spec, fallback_body=fake_fb,
                     )
                 )
                 try:
@@ -1664,6 +1908,8 @@ class CookieProxyUpstream(BaseUpstream):
                         await asyncio.sleep(0.5)
                         elapsed_hb += 0.5
                         if await fastapi_request.is_disconnected():
+                            if telemetry is not None:
+                                telemetry["cancelled"] = True
                             collect_task.cancel()
                             try:
                                 await collect_task
@@ -1688,6 +1934,8 @@ class CookieProxyUpstream(BaseUpstream):
 
                 kind = res.get("kind")
                 if kind == "cancelled":
+                    if telemetry is not None:
+                        telemetry["cancelled"] = True
                     return
                 if kind != "ok":
                     raise CookieAttemptError(
@@ -1704,10 +1952,20 @@ class CookieProxyUpstream(BaseUpstream):
                 if res.get("reasoning_text"):
                     yield _make_openai_chunk(response_id, model_display, reasoning_content=res["reasoning_text"])
                 yield _make_openai_chunk(response_id, model_display, content=full_text or " ")
+                p_u, th_u, out_u, _ = _extract_studio_usage_detail(res.get("usage_meta"))
                 usage = _record_studio_usage(res.get("usage_meta"))
+                fin_r = res.get("finish_reason", "stop")
+                if telemetry is not None:
+                    telemetry["gen_time"] = float(res.get("unary_elapsed") or 0.0)
+                    telemetry["finish_reason"] = fin_r
+                    telemetry["out_chars"] = len(full_text)
+                    telemetry["has_usage"] = bool(p_u > 0 or th_u > 0 or out_u > 0)
+                    telemetry["p_tk"] = p_u
+                    telemetry["th_tk"] = th_u
+                    telemetry["out_tk"] = out_u
                 if want_usage:
                     yield _make_usage_chunk(response_id, model_display, usage)
-                yield _make_openai_chunk(response_id, model_display, finish_reason=res.get("finish_reason", "stop"))
+                yield _make_openai_chunk(response_id, model_display, finish_reason=fin_r)
                 yield "data: [DONE]\n\n"
                 print(f"✅ [Studio] {base_model_name} | 假流式完成")
 
@@ -1715,42 +1973,28 @@ class CookieProxyUpstream(BaseUpstream):
 
         # ---------- 2. 真流式 ----------
         if is_stream:
+            if telemetry is not None:
+                telemetry["is_unary"] = False
+                telemetry["mode_label"] = "⚡ 真流式"
             async def stream_generator_once():
                 last_hb_ts = time.time()
                 native_fallback_state = {"latched": False}
 
                 if await fastapi_request.is_disconnected():
+                    if telemetry is not None:
+                        telemetry["cancelled"] = True
                     return
 
                 body = await build_batch_graphql_body_async(
                     project_id, base_model_name, request_obj,
                     prefill_active=prefill_active, force_search=force_builtin_search,
-                    native_tools=True, sandbox_spec=sandbox_spec,
+                    native_tools=True, sandbox_spec=sandbox_spec, enable_stream_fc_args=False,
                 )
-                fallback_body = None
-                if native_custom_tools or sandbox_spec.enabled:
-                    async def fallback_body():
-                        native_fallback_state["latched"] = True
-                        fb_req = request_obj
-                        if sandbox_spec.enabled and orig_clean_msgs is not None:
-                            fb_msgs = orig_clean_msgs
-                            if _prefill_mode != "off":
-                                _clean_fb_msgs, _, _ = apply_prefill_compat(
-                                    orig_clean_msgs,
-                                    _prefill_mode,
-                                    allow_model_last=not _profile["requires_user_last_turn"],
-                                    instruction_template=_prefill_tpl(_inj_settings.get("prefill_instruction", ""), _profile["is_image"]),
-                                    cot_guard=bool(_inj_settings.get("prefill_cot_guard", True)) and not _profile["is_image"],
-                                    synthetic_tool_name="",
-                                    has_callable_client_tools=False,
-                                )
-                                fb_msgs = _clean_fb_msgs
-                            fb_req = request_obj.model_copy(update={"messages": fb_msgs})
-                        return await build_batch_graphql_body_async(
-                            project_id, base_model_name, fb_req,
-                            prefill_active=prefill_active, force_search=force_builtin_search,
-                            native_tools=False, sandbox_spec=None,
-                        )
+                fallback_body = (
+                    (lambda: _build_clean_fallback_body(native_fallback_state))
+                    if (native_custom_tools or sandbox_spec.enabled)
+                    else None
+                )
                 req_headers = build_headers(_get_cookie_string()) or headers
                 if debug_outbound:
                     from api_helpers import print_outbound_debug_report
@@ -1785,181 +2029,280 @@ class CookieProxyUpstream(BaseUpstream):
                         synthetic_tool_name=synth_tool_name, prefill_text=prefill_text
                     )
                     pending_stream_imgs: list[bytes] = []
+                    first_stream_tool_id: Optional[str] = None
+                    stream_req_t0 = time.monotonic()
+                    first_tok_t0: Optional[float] = None
+                    stream_out_chars = len(prefill_text) if prefill_text else 0
+                    saw_thought_stream = False
 
-                    async for status, data in _execute_stream_request_generator(
-                        client, req_headers, body, sampler=sampler, fallback_body=fallback_body,
-                    ):
-                        if not has_yielded_to_client and await fastapi_request.is_disconnected():
-                            return
-
-                        if status == "thought":
-                            got_thought = True
-                            if strip_thoughts:
-                                now_ts = time.time()
-                                if now_ts - last_hb_ts >= 2.0:
-                                    last_hb_ts = now_ts
-                                    yield _sse_heartbeat()
-                                continue
-
-                        if status == "function_call":
-                            completed_calls, synth_delta, synth_sig = fc_assembler.feed_with_synthetic(
-                                data, thought_signature=_signature_bytes_from_wire(data.get("thought_signature")),
-                            )
-                            if synth_delta:
-                                if not has_yielded_to_client:
-                                    print(f"⚡ [Studio] {base_model_name} | 连接建立，正在实时流式输出...")
-                                    yield _make_openai_chunk(response_id, model_display, role="assistant")
-                                    has_yielded_to_client = True
-                                if prefill_text and not prefill_emitted:
-                                    prefill_emitted = True
-                                    yield _make_openai_chunk(response_id, model_display, content=prefill_text)
-                                got_text = True
-                                out = deduper.feed(synth_delta)
-                                if out:
-                                    stream_part_order.append({"type": "ordinary", "index": len(stream_ordinary_metadata)})
-                                    stream_ordinary_metadata.append(ordinary_part_metadata("text", out, synth_sig))
-                                    yield _make_openai_chunk(response_id, model_display, content=out)
-                            elif synth_sig and stream_ordinary_metadata:
-                                stream_ordinary_metadata[-1]["thought_signature"] = _encode_wire_signature(synth_sig)
-                            for c_item in completed_calls:
-                                if not has_yielded_to_client:
-                                    print(f"⚡ [Studio] {base_model_name} | 连接建立，正在实时流式输出...")
-                                    yield _make_openai_chunk(response_id, model_display, role="assistant")
-                                    has_yielded_to_client = True
-                                tool_payload = _openai_tool_call(response_id, tool_call_index, c_item)
-                                tool_payload["index"] = tool_call_index
-                                stream_part_order.append({"type": "tool_call", "index": tool_call_index})
-                                yield _make_openai_chunk(response_id, model_display, tool_calls=[tool_payload])
-                                tool_call_index += 1
-                                got_tool_call = True
-                            if fc_assembler.synthetic_halted:
-                                print(f"🛑 [Studio 抗截断保护] 检测到 {base_model_name} 工具闭合溢出特征，已平滑切除并立即断开上游流。")
-                                break
-
-                        elif status == "thought_signature":
-                            signature = _signature_bytes_from_wire(data.get("value"))
-                            if signature and pending_stream_imgs:
-                                for ib in pending_stream_imgs:
-                                    if not image_signature_store.get(ib):
-                                        image_signature_store.put(ib, signature)
-                            extra = thought_signature_extra(signature, data.get("part_kind"))
-                            if extra:
-                                if stream_ordinary_metadata:
-                                    stream_ordinary_metadata[-1]["thought_signature"] = _encode_wire_signature(signature)
-                                elif data.get("part_kind") == "signature_only":
-                                    stream_part_order.append({"type": "ordinary", "index": 0})
-                                    stream_ordinary_metadata.append(
-                                        ordinary_part_metadata("signature_only", "", signature))
-                                google = extra.setdefault("google", {})
-                                if stream_ordinary_metadata:
-                                    google["ordinary_parts"] = list(stream_ordinary_metadata)
-                                if got_tool_call:
-                                    google["part_order"] = list(stream_part_order)
-                                if has_yielded_to_client:
-                                    yield _make_openai_chunk(response_id, model_display, extra_content=extra)
-
-                        elif status in ("text", "thought", "image", "api_error_text"):
-                            if status == "text" and fc_assembler.synthetic_hit:
-                                continue
-                            if status == "api_error_text" and not has_yielded_to_client:
-                                err_str = str(data)
-                                is_auth = _is_cookie_expired_error(err_str) or _is_project_error(err_str)
-                                is_ret = (not is_auth) and (
-                                    _is_retryable_error(err_str) or err_str.startswith("连接中断")
-                                )
-                                raise CookieAttemptError(
-                                    403 if is_auth else (503 if is_ret else 400),
-                                    err_str,
-                                    is_retryable=is_ret,
-                                    is_auth_or_billing=is_auth,
-                                )
-                            if not has_yielded_to_client:
-                                print(f"⚡ [Studio] {base_model_name} | 连接建立，正在实时流式输出...")
-                                yield _make_openai_chunk(response_id, model_display, role="assistant")
-                                has_yielded_to_client = True
+                    stream_gen = _execute_stream_request_generator(
+                        client, req_headers, body, sampler=sampler,
+                        fallback_body=fallback_body, fallback_state=native_fallback_state,
+                    )
+                    try:
+                        async for status, data in stream_gen:
+                            if not has_yielded_to_client and await fastapi_request.is_disconnected():
+                                if telemetry is not None:
+                                    telemetry["cancelled"] = True
+                                return
+                            if native_fallback_state["latched"] and fc_assembler.synthetic_tool_name:
+                                fc_assembler.synthetic_tool_name = ""
+                                if telemetry is not None:
+                                    telemetry["sandbox"] = False
 
                             if status == "thought":
-                                stream_part_order.append({"type": "ordinary", "index": len(stream_ordinary_metadata)})
-                                stream_ordinary_metadata.append(ordinary_part_metadata("thought", data, None))
-                                yield _make_openai_chunk(response_id, model_display, reasoning_content=data)
-                            elif status == "api_error_text":
-                                print(f"❌ [Studio 流中断报错] 模型={base_model_name} | {data[:2000]}")
-                                yield _make_openai_chunk(response_id, model_display, content=f"\n[Studio API 错误] {data}")
-                            elif status == "image":
-                                img_md = data["markdown"] if isinstance(data, dict) else str(data)
-                                img_b = data.get("raw_bytes", b"") if isinstance(data, dict) else b""
-                                if img_b:
-                                    pending_stream_imgs.append(img_b)
-                                if prefill_text and not prefill_emitted:
-                                    prefill_emitted = True
-                                    yield _make_openai_chunk(response_id, model_display, content=prefill_text)
-                                got_text = True
-                                stream_part_order.append({"type": "ordinary", "index": len(stream_ordinary_metadata)})
-                                stream_ordinary_metadata.append(ordinary_part_metadata("text", img_md, None))
-                                yield _make_openai_chunk(response_id, model_display, content=img_md)
-                            else:
-                                if prefill_text and not prefill_emitted:
-                                    prefill_emitted = True
-                                    yield _make_openai_chunk(response_id, model_display, content=prefill_text)
-                                got_text = True
-                                out = deduper.feed(data)
-                                if out:
-                                    stream_part_order.append({"type": "ordinary", "index": len(stream_ordinary_metadata)})
-                                    stream_ordinary_metadata.append(ordinary_part_metadata("text", out, None))
-                                    yield _make_openai_chunk(response_id, model_display, content=out)
+                                got_thought = True
+                                if strip_thoughts:
+                                    now_ts = time.time()
+                                    if now_ts - last_hb_ts >= 2.0:
+                                        last_hb_ts = now_ts
+                                        yield _sse_heartbeat()
+                                    continue
+                                if first_tok_t0 is None:
+                                    first_tok_t0 = time.monotonic()
+                                saw_thought_stream = True
 
-                        elif status == "finish":
-                            finish_raw = data
-                        elif status == "safety":
-                            _sh = _safety_html_if_enabled(data)
-                            if _sh:
-                                yield _make_openai_chunk(response_id, model_display, content=_sh)
-                        elif status == "usage":
-                            usage_meta = data
-                        elif status == "blocked":
-                            blocked_msg = data
-
-                        elif status == "cookie_error":
-                            if not has_yielded_to_client:
-                                raise CookieAttemptError(403, str(data), is_retryable=False, is_auth_or_billing=True)
-                            stats.add_error()
-                            yield _make_openai_chunk(response_id, model_display, content=f"[Studio 权限错误] {data}")
-                            yield _make_openai_chunk(response_id, model_display, finish_reason="stop")
-                            yield "data: [DONE]\n\n"
-                            return
-
-                        elif status in ("retryable_error", "fatal_error"):
-                            if not has_yielded_to_client:
-                                raise CookieAttemptError(
-                                    503 if status == "retryable_error" else 400,
-                                    str(data),
-                                    is_retryable=(status == "retryable_error"),
-                                    is_auth_or_billing=False,
+                            if status == "function_call":
+                                if first_tok_t0 is None:
+                                    first_tok_t0 = time.monotonic()
+                                completed_calls, synth_delta, synth_sig = fc_assembler.feed_with_synthetic(
+                                    data, thought_signature=_signature_bytes_from_wire(data.get("thought_signature")),
                                 )
-                            stats.add_error()
-                            yield _make_openai_chunk(response_id, model_display, content=f"\n[Studio 错误] {data}")
-                            yield _make_openai_chunk(response_id, model_display, finish_reason="stop")
-                            yield "data: [DONE]\n\n"
-                            return
+                                if synth_delta:
+                                    if not has_yielded_to_client:
+                                        print(f"⚡ [Studio] {base_model_name} | 连接建立，正在实时流式输出...")
+                                        yield _make_openai_chunk(response_id, model_display, role="assistant")
+                                        has_yielded_to_client = True
+                                    if prefill_text and not prefill_emitted:
+                                        prefill_emitted = True
+                                        yield _make_openai_chunk(response_id, model_display, content=prefill_text)
+                                    got_text = True
+                                    out = deduper.feed(synth_delta)
+                                    if out:
+                                        stream_out_chars += len(out)
+                                        _append_merged_ordinary_meta(
+                                            stream_ordinary_metadata,
+                                            stream_part_order,
+                                            ordinary_part_metadata("text", out, synth_sig),
+                                        )
+                                        yield _make_openai_chunk(response_id, model_display, content=out)
+                                elif synth_sig and stream_ordinary_metadata:
+                                    stream_ordinary_metadata[-1]["thought_signature"] = _encode_wire_signature(synth_sig)
+                                for c_item in completed_calls:
+                                    if not has_yielded_to_client:
+                                        print(f"⚡ [Studio] {base_model_name} | 连接建立，正在实时流式输出...")
+                                        yield _make_openai_chunk(response_id, model_display, role="assistant")
+                                        has_yielded_to_client = True
+                                    tool_payload = _openai_tool_call(response_id, tool_call_index, c_item)
+                                    tool_payload["index"] = tool_call_index
+                                    if tool_call_index == 0:
+                                        first_stream_tool_id = tool_payload["id"]
+                                    stream_part_order.append({"type": "tool_call", "index": tool_call_index})
+                                    yield _make_openai_chunk(response_id, model_display, tool_calls=[tool_payload])
+                                    tool_call_index += 1
+                                    got_tool_call = True
+                                if fc_assembler.synthetic_halted:
+                                    print(f"🛑 [Studio 抗截断保护] 检测到 {base_model_name} 工具闭合溢出特征，已平滑切除并立即断开上游流。")
+                                    break
+
+                            elif status == "thought_signature":
+                                signature = _signature_bytes_from_wire(data.get("value"))
+                                if signature:
+                                    fc_assembler.note_turn_signature(signature)
+                                    if first_stream_tool_id:
+                                        rec_chk = signature_store.get_record(first_stream_tool_id)
+                                        if rec_chk is None or rec_chk.state is not SignatureState.SIGNED:
+                                            signature_store.put_record(
+                                                first_stream_tool_id, SignatureRecord(SignatureState.SIGNED, signature)
+                                            )
+                                if signature and pending_stream_imgs:
+                                    for ib in pending_stream_imgs:
+                                        if not image_signature_store.get(ib):
+                                            image_signature_store.put(ib, signature)
+                                if signature:
+                                    if stream_ordinary_metadata:
+                                        stream_ordinary_metadata[-1]["thought_signature"] = _encode_wire_signature(signature)
+                                    elif data.get("part_kind") == "signature_only":
+                                        _append_merged_ordinary_meta(
+                                            stream_ordinary_metadata,
+                                            stream_part_order,
+                                            ordinary_part_metadata("signature_only", "", signature),
+                                        )
+
+                            elif status in ("text", "thought", "image", "api_error_text"):
+                                if status == "text" and fc_assembler.synthetic_hit:
+                                    continue
+                                if status == "api_error_text" and not has_yielded_to_client:
+                                    err_str = str(data)
+                                    is_auth = _is_cookie_expired_error(err_str) or _is_project_error(err_str)
+                                    is_ret = (not is_auth) and (
+                                        _is_retryable_error(err_str) or err_str.startswith("连接中断")
+                                    )
+                                    raise CookieAttemptError(
+                                        403 if is_auth else (503 if is_ret else 400),
+                                        err_str,
+                                        is_retryable=is_ret,
+                                        is_auth_or_billing=is_auth,
+                                    )
+                                if not has_yielded_to_client:
+                                    print(f"⚡ [Studio] {base_model_name} | 连接建立，正在实时流式输出...")
+                                    yield _make_openai_chunk(response_id, model_display, role="assistant")
+                                    has_yielded_to_client = True
+
+                                if status == "thought":
+                                    _append_merged_ordinary_meta(
+                                        stream_ordinary_metadata,
+                                        stream_part_order,
+                                        ordinary_part_metadata("thought", data, None),
+                                    )
+                                    yield _make_openai_chunk(response_id, model_display, reasoning_content=data)
+                                elif status == "api_error_text":
+                                    if telemetry is not None:
+                                        telemetry["midstream_error"] = str(data)
+                                    print(f"❌ [Studio 流中断报错] 模型={base_model_name} | {data[:2000]}")
+                                    yield _make_stream_error(502, str(data))
+                                elif status == "image":
+                                    if first_tok_t0 is None:
+                                        first_tok_t0 = time.monotonic()
+                                    img_md = data["markdown"] if isinstance(data, dict) else str(data)
+                                    img_b = data.get("raw_bytes", b"") if isinstance(data, dict) else b""
+                                    if img_b:
+                                        pending_stream_imgs.append(img_b)
+                                    if prefill_text and not prefill_emitted:
+                                        prefill_emitted = True
+                                        yield _make_openai_chunk(response_id, model_display, content=prefill_text)
+                                    got_text = True
+                                    _append_merged_ordinary_meta(
+                                        stream_ordinary_metadata,
+                                        stream_part_order,
+                                        ordinary_part_metadata("text", img_md, None),
+                                    )
+                                    yield _make_openai_chunk(response_id, model_display, content=img_md)
+                                else:
+                                    if first_tok_t0 is None:
+                                        first_tok_t0 = time.monotonic()
+                                    if prefill_text and not prefill_emitted:
+                                        prefill_emitted = True
+                                        yield _make_openai_chunk(response_id, model_display, content=prefill_text)
+                                    got_text = True
+                                    out = deduper.feed(data)
+                                    if out:
+                                        stream_out_chars += len(out)
+                                        _append_merged_ordinary_meta(
+                                            stream_ordinary_metadata,
+                                            stream_part_order,
+                                            ordinary_part_metadata("text", out, None),
+                                        )
+                                        yield _make_openai_chunk(response_id, model_display, content=out)
+
+                            elif status == "finish":
+                                finish_raw = data
+                            elif status == "safety":
+                                _sh = _safety_html_if_enabled(data)
+                                if _sh:
+                                    yield _make_openai_chunk(response_id, model_display, content=_sh)
+                            elif status == "usage":
+                                usage_meta = data
+                            elif status == "blocked":
+                                blocked_msg = data
+
+                            elif status == "cookie_error":
+                                if not has_yielded_to_client:
+                                    raise CookieAttemptError(403, str(data), is_retryable=False, is_auth_or_billing=True)
+                                _salv_ck = fc_assembler.flush_synthetic_tail()
+                                if _salv_ck:
+                                    _salv_out = deduper.feed(_salv_ck) if deduper else _salv_ck
+                                    if _salv_out:
+                                        yield _make_openai_chunk(response_id, model_display, content=_salv_out)
+                                if telemetry is not None:
+                                    telemetry["midstream_error"] = str(data)
+                                    telemetry["error_code"] = 403
+                                stats.add_error()
+                                yield _make_stream_error(403, str(data))
+                                yield _make_openai_chunk(response_id, model_display, finish_reason="length")
+                                yield "data: [DONE]\n\n"
+                                return
+
+                            elif status in ("retryable_error", "fatal_error"):
+                                if not has_yielded_to_client:
+                                    raise CookieAttemptError(
+                                        503 if status == "retryable_error" else 400,
+                                        str(data),
+                                        is_retryable=(status == "retryable_error"),
+                                        is_auth_or_billing=False,
+                                    )
+                                _salv_ck2 = fc_assembler.flush_synthetic_tail()
+                                if _salv_ck2:
+                                    _salv_out2 = deduper.feed(_salv_ck2) if deduper else _salv_ck2
+                                    if _salv_out2:
+                                        yield _make_openai_chunk(response_id, model_display, content=_salv_out2)
+                                if telemetry is not None:
+                                    telemetry["midstream_error"] = str(data)
+                                    telemetry["error_code"] = 503 if status == "retryable_error" else 400
+                                stats.add_error()
+                                yield _make_stream_error(503 if status == "retryable_error" else 400, str(data))
+                                yield _make_openai_chunk(response_id, model_display, finish_reason="length")
+                                yield "data: [DONE]\n\n"
+                                return
+
+                    finally:
+                        if hasattr(stream_gen, "aclose"):
+                            try:
+                                await stream_gen.aclose()
+                            except Exception:
+                                pass
 
                     rem_synth = fc_assembler.flush_synthetic_tail()
-                    if rem_synth:
-                        out = deduper.feed(rem_synth) if deduper else rem_synth
+                    rem_sig = fc_assembler.pop_synth_signature()
+                    if rem_synth or rem_sig:
+                        out = deduper.feed(rem_synth) if (deduper and rem_synth) else rem_synth
                         if out:
+                            stream_out_chars += len(out)
                             got_text = True
                             if not has_yielded_to_client:
                                 yield _make_openai_chunk(response_id, model_display, role="assistant")
                                 has_yielded_to_client = True
-                            stream_part_order.append({"type": "ordinary", "index": len(stream_ordinary_metadata)})
-                            stream_ordinary_metadata.append(ordinary_part_metadata("text", out, None))
+                            if prefill_text and not prefill_emitted:
+                                prefill_emitted = True
+                                yield _make_openai_chunk(response_id, model_display, content=prefill_text)
+                            _append_merged_ordinary_meta(
+                                stream_ordinary_metadata,
+                                stream_part_order,
+                                ordinary_part_metadata("text", out, rem_sig),
+                            )
                             yield _make_openai_chunk(response_id, model_display, content=out)
+                        elif rem_sig and stream_ordinary_metadata:
+                            stream_ordinary_metadata[-1]["thought_signature"] = _encode_wire_signature(rem_sig)
 
                     for c_item in fc_assembler.flush():
+                        if synth_tool_name and not native_fallback_state["latched"] and c_item.get("name") == synth_tool_name:
+                            _extra_s = extract_synthetic_content(
+                                c_item.get("args"), emit_tool_name=synth_tool_name, prefill_text=prefill_text
+                            )
+                            _out_s = deduper.feed(_extra_s) if (deduper and _extra_s) else _extra_s
+                            if _out_s:
+                                stream_out_chars += len(_out_s)
+                                got_text = True
+                                if not has_yielded_to_client:
+                                    yield _make_openai_chunk(response_id, model_display, role="assistant")
+                                    has_yielded_to_client = True
+                                if prefill_text and not prefill_emitted:
+                                    prefill_emitted = True
+                                    yield _make_openai_chunk(response_id, model_display, content=prefill_text)
+                                _append_merged_ordinary_meta(
+                                    stream_ordinary_metadata,
+                                    stream_part_order,
+                                    ordinary_part_metadata("text", _out_s, c_item.get("thought_signature")),
+                                )
+                                yield _make_openai_chunk(response_id, model_display, content=_out_s)
+                            continue
                         if not has_yielded_to_client:
                             yield _make_openai_chunk(response_id, model_display, role="assistant")
                             has_yielded_to_client = True
                         tool_payload = _openai_tool_call(response_id, tool_call_index, c_item)
                         tool_payload["index"] = tool_call_index
+                        if tool_call_index == 0:
+                            first_stream_tool_id = tool_payload["id"]
                         stream_part_order.append({"type": "tool_call", "index": tool_call_index})
                         yield _make_openai_chunk(response_id, model_display, tool_calls=[tool_payload])
                         tool_call_index += 1
@@ -1981,32 +2324,74 @@ class CookieProxyUpstream(BaseUpstream):
                             is_auth_or_billing=False,
                         )
 
-                    if prefill_text and not prefill_emitted:
+                    if prefill_text and got_text and not prefill_emitted:
                         prefill_emitted = True
                         yield _make_openai_chunk(response_id, model_display, content=prefill_text)
                     tail = deduper.flush()
                     if tail:
-                        stream_part_order.append({"type": "ordinary", "index": len(stream_ordinary_metadata)})
-                        stream_ordinary_metadata.append(ordinary_part_metadata("text", tail, None))
+                        stream_out_chars += len(tail)
+                        _append_merged_ordinary_meta(
+                            stream_ordinary_metadata,
+                            stream_part_order,
+                            ordinary_part_metadata("text", tail, None),
+                        )
                         yield _make_openai_chunk(response_id, model_display, content=tail)
 
-                    if got_tool_call and stream_ordinary_metadata:
-                        google = {
-                            "ordinary_parts": list(stream_ordinary_metadata),
-                            "part_order": list(stream_part_order),
-                        }
-                        last_signed = next((item for item in reversed(stream_ordinary_metadata)
-                                            if item.get("thought_signature")), None)
-                        if last_signed:
-                            google["thought_signature"] = last_signed["thought_signature"]
-                            google["thought_signature_part"] = last_signed["kind"]
-                        yield _make_openai_chunk(
-                            response_id, model_display, extra_content={"google": google})
-                    yield _make_openai_chunk(
-                        response_id, model_display,
-                        finish_reason="tool_calls" if got_tool_call else _map_finish_reason(finish_raw))
+                    final_extra = None
+                    if stream_ordinary_metadata:
+                        last_signed = next(
+                            (item for item in reversed(stream_ordinary_metadata) if item.get("thought_signature")),
+                            None,
+                        )
+                        if got_tool_call or last_signed:
+                            google: Dict[str, Any] = {"ordinary_parts": list(stream_ordinary_metadata)}
+                            if got_tool_call:
+                                google["part_order"] = list(stream_part_order)
+                            if last_signed:
+                                google["thought_signature"] = last_signed["thought_signature"]
+                                google["thought_signature_part"] = last_signed["kind"]
+                            final_extra = {"google": google}
 
+                    final_fr_stream = (
+                        "tool_calls"
+                        if got_tool_call
+                        else ("stop" if fc_assembler.synthetic_halted else _map_finish_reason(finish_raw))
+                    )
+                    yield _make_openai_chunk(
+                        response_id,
+                        model_display,
+                        extra_content=final_extra,
+                        finish_reason=final_fr_stream,
+                    )
+
+                    stream_end_t0 = time.monotonic()
+                    p_u_s, th_u_s, out_u_s, _ = _extract_studio_usage_detail(usage_meta)
                     usage = _record_studio_usage(usage_meta)
+                    if telemetry is not None:
+                        # Cookie 通道开启抗截断且未流式回传思考时，上游以单帧整包返回 functionCall，自动标记为整包耗时以防出现“吐 0.0s”
+                        if (
+                            fc_assembler.synthetic_hit
+                            and not saw_thought_stream
+                            and first_tok_t0 is not None
+                            and (stream_end_t0 - first_tok_t0) < 0.08
+                        ):
+                            telemetry["is_unary"] = True
+                            telemetry["ttft"] = None
+                            telemetry["gen_time"] = max(0.0, stream_end_t0 - stream_req_t0)
+                        elif first_tok_t0 is not None:
+                            telemetry["ttft"] = max(0.0, first_tok_t0 - stream_req_t0)
+                            telemetry["gen_time"] = max(0.0, stream_end_t0 - first_tok_t0)
+                        else:
+                            telemetry["ttft"] = None
+                            telemetry["gen_time"] = max(0.0, stream_end_t0 - stream_req_t0)
+                        telemetry["saw_thought_stream"] = saw_thought_stream
+                        telemetry["finish_reason"] = final_fr_stream
+                        telemetry["tool_calls"] = bool(got_tool_call)
+                        telemetry["out_chars"] = stream_out_chars
+                        telemetry["has_usage"] = bool(p_u_s > 0 or th_u_s > 0 or out_u_s > 0)
+                        telemetry["p_tk"] = p_u_s
+                        telemetry["th_tk"] = th_u_s
+                        telemetry["out_tk"] = out_u_s
                     if want_usage:
                         yield _make_usage_chunk(response_id, model_display, usage)
 
@@ -2018,12 +2403,15 @@ class CookieProxyUpstream(BaseUpstream):
 
             return StreamingResponse(stream_generator_once(), media_type="text/event-stream")
 
-        # ---------- 3. 非流式 ----------
+        # ---------- 3. 非流式（整包 POST 返回） ----------
+        if telemetry is not None:
+            telemetry["is_unary"] = True
+            telemetry["mode_label"] = "🖼️ 生图非流" if is_image else "📦 非流式"
         try:
             body = await build_batch_graphql_body_async(
                 project_id, base_model_name, request_obj,
                 prefill_active=prefill_active, force_search=force_builtin_search,
-                native_tools=True, sandbox_spec=sandbox_spec,
+                native_tools=True, sandbox_spec=sandbox_spec, enable_stream_fc_args=False,
             )
             req_headers = build_headers(_get_cookie_string()) or headers
             if debug_outbound:
@@ -2041,6 +2429,7 @@ class CookieProxyUpstream(BaseUpstream):
                     prefill_text=prefill_text,
                 )
 
+            ns_post_t0 = time.monotonic()
             async with httpx.AsyncClient(**client_kwargs) as client:
                 post_task = asyncio.create_task(
                     client.post(BATCH_GRAPHQL_URL, headers=req_headers, json=body)
@@ -2048,6 +2437,8 @@ class CookieProxyUpstream(BaseUpstream):
                 while not post_task.done():
                     await asyncio.sleep(0.5)
                     if await fastapi_request.is_disconnected():
+                        if telemetry is not None:
+                            telemetry["cancelled"] = True
                         post_task.cancel()
                         try:
                             await post_task
@@ -2060,13 +2451,13 @@ class CookieProxyUpstream(BaseUpstream):
 
                 if (native_custom_tools or sandbox_spec.enabled) and _native_tool_error_response(response.status_code, response.text):
                     synth_tool_name = ""
-                    resolved_fallback = await build_batch_graphql_body_async(
-                        project_id, base_model_name, request_obj,
-                        prefill_active=prefill_active, force_search=force_builtin_search,
-                        native_tools=False, sandbox_spec=None,
-                    )
-                    print("⚠️ [Studio] 当前模型/协议拒绝原生函数 Schema；已自动降级为文本工具观测。")
+                    if telemetry is not None:
+                        telemetry["sandbox"] = False
+                    resolved_fallback = await _build_clean_fallback_body()
+                    print("⚠️ [Studio] 当前模型/协议拒绝原生函数 Schema；已自动剥离控制指令并降级为文本工具观测。")
+                    ns_post_t0 = time.monotonic()
                     response = await client.post(BATCH_GRAPHQL_URL, headers=req_headers, json=resolved_fallback)
+            ns_post_elapsed = max(0.0, time.monotonic() - ns_post_t0)
 
             if response.status_code != 200:
                 clean_msg = _extract_clean_error_message(response.text)
@@ -2111,28 +2502,33 @@ class CookieProxyUpstream(BaseUpstream):
                         if fc_assembler.synthetic_hit:
                             continue
                         full_text += data
-                        part_order.append({"type": "ordinary", "index": len(ordinary_metadata)})
-                        ordinary_metadata.append(ordinary_part_metadata("text", data, None))
+                        _append_merged_ordinary_meta(
+                            ordinary_metadata, part_order, ordinary_part_metadata("text", data, None)
+                        )
                     elif event_type == "thought":
                         reasoning_text += data
-                        part_order.append({"type": "ordinary", "index": len(ordinary_metadata)})
-                        ordinary_metadata.append(ordinary_part_metadata("thought", data, None))
+                        _append_merged_ordinary_meta(
+                            ordinary_metadata, part_order, ordinary_part_metadata("thought", data, None)
+                        )
                     elif event_type == "image":
                         img_md = data["markdown"] if isinstance(data, dict) else str(data)
                         img_b = data.get("raw_bytes", b"") if isinstance(data, dict) else b""
                         if img_b:
                             pending_nonstream_imgs.append(img_b)
                         full_text += img_md
-                        part_order.append({"type": "ordinary", "index": len(ordinary_metadata)})
-                        ordinary_metadata.append(ordinary_part_metadata("text", img_md, None))
+                        _append_merged_ordinary_meta(
+                            ordinary_metadata, part_order, ordinary_part_metadata("text", img_md, None)
+                        )
                     elif event_type == "function_call":
                         completed_calls, s_delta, s_sig = fc_assembler.feed_with_synthetic(
                             data, thought_signature=_signature_bytes_from_wire(data.get("thought_signature")),
                         )
-                        if s_delta:
-                            synth_text += s_delta
-                            part_order.append({"type": "ordinary", "index": len(ordinary_metadata)})
-                            ordinary_metadata.append(ordinary_part_metadata("text", s_delta, s_sig))
+                        if s_delta or s_sig:
+                            if s_delta:
+                                synth_text += s_delta
+                            _append_merged_ordinary_meta(
+                                ordinary_metadata, part_order, ordinary_part_metadata("text", s_delta, s_sig)
+                            )
                             if s_sig:
                                 message_extra = thought_signature_extra(s_sig, "text")
                         for c_item in completed_calls:
@@ -2140,6 +2536,16 @@ class CookieProxyUpstream(BaseUpstream):
                             tool_calls.append(_openai_tool_call(response_id, len(tool_calls), c_item))
                     elif event_type == "thought_signature":
                         sig = _signature_bytes_from_wire(data.get("value"))
+                        if sig:
+                            fc_assembler.note_turn_signature(sig)
+                            if tool_calls:
+                                f_id = tool_calls[0].get("id")
+                                if f_id:
+                                    rec_chk = signature_store.get_record(f_id)
+                                    if rec_chk is None or rec_chk.state is not SignatureState.SIGNED:
+                                        signature_store.put_record(
+                                            f_id, SignatureRecord(SignatureState.SIGNED, sig)
+                                        )
                         if sig and pending_nonstream_imgs:
                             for ib in pending_nonstream_imgs:
                                 if not image_signature_store.get(ib):
@@ -2149,8 +2555,11 @@ class CookieProxyUpstream(BaseUpstream):
                             if ordinary_metadata:
                                 ordinary_metadata[-1]["thought_signature"] = _encode_wire_signature(sig)
                             elif data.get("part_kind") == "signature_only":
-                                part_order.append({"type": "ordinary", "index": len(ordinary_metadata)})
-                                ordinary_metadata.append(ordinary_part_metadata("signature_only", "", sig))
+                                _append_merged_ordinary_meta(
+                                    ordinary_metadata,
+                                    part_order,
+                                    ordinary_part_metadata("signature_only", "", sig),
+                                )
                     elif event_type == "finish":
                         finish_raw = data
                     elif event_type == "safety":
@@ -2172,22 +2581,36 @@ class CookieProxyUpstream(BaseUpstream):
                         fatal_error = f"{diag} — {clean_em}"
 
             tail_synth = fc_assembler.flush_synthetic_tail()
-            if tail_synth:
-                synth_text += tail_synth
-                part_order.append({"type": "ordinary", "index": len(ordinary_metadata)})
-                ordinary_metadata.append(ordinary_part_metadata("text", tail_synth, None))
+            tail_sig = fc_assembler.pop_synth_signature()
+            if tail_synth or tail_sig:
+                if tail_synth:
+                    synth_text += tail_synth
+                _append_merged_ordinary_meta(
+                    ordinary_metadata, part_order, ordinary_part_metadata("text", tail_synth, tail_sig)
+                )
+                if tail_sig:
+                    message_extra = thought_signature_extra(tail_sig, "text")
             for c_item in fc_assembler.flush():
                 if synth_tool_name and c_item.get("name") == synth_tool_name:
-                    synth_text += extract_synthetic_content(
+                    extra_s = extract_synthetic_content(
                         c_item.get("args"), emit_tool_name=synth_tool_name, prefill_text=prefill_text
                     )
+                    if extra_s:
+                        synth_text += extra_s
+                        _append_merged_ordinary_meta(
+                            ordinary_metadata,
+                            part_order,
+                            ordinary_part_metadata("text", extra_s, c_item.get("thought_signature")),
+                        )
                     continue
                 part_order.append({"type": "tool_call", "index": len(tool_calls)})
                 tool_calls.append(_openai_tool_call(response_id, len(tool_calls), c_item))
-            if synth_text:
+            if synth_text or fc_assembler.synthetic_hit:
                 full_text = synth_text
+                if fc_assembler.synthetic_hit and not synth_text:
+                    ordinary_metadata = [m for m in ordinary_metadata if m.get("kind") != "text"]
 
-            got_text = bool(full_text.strip())
+            got_text = bool(full_text.strip() or (prefill_text and full_text))
             got_output = got_text or bool(tool_calls)
 
             if not got_output:
@@ -2217,11 +2640,25 @@ class CookieProxyUpstream(BaseUpstream):
                 full_text += f"\n\n[Studio 中途报错] {fatal_error}"
             if prefill_text and got_text:
                 full_text = prefill_text + strip_prefill_overlap(prefill_text, full_text)
-            finish_reason = "tool_calls" if tool_calls else _map_finish_reason(finish_raw)
+            finish_reason = (
+                "tool_calls"
+                if tool_calls
+                else ("stop" if fc_assembler.synthetic_halted else _map_finish_reason(finish_raw))
+            )
             elapsed = time.time() - start_time
             print(f"✅ [Studio] {base_model_name} | {len(full_text)} 字符 | {elapsed:.1f}s")
 
+            p_u_ns, th_u_ns, out_u_ns, _ = _extract_studio_usage_detail(usage_meta)
             usage = _record_studio_usage(usage_meta)
+            if telemetry is not None:
+                telemetry["gen_time"] = ns_post_elapsed
+                telemetry["finish_reason"] = finish_reason
+                telemetry["tool_calls"] = bool(tool_calls)
+                telemetry["out_chars"] = len(full_text)
+                telemetry["has_usage"] = bool(p_u_ns > 0 or th_u_ns > 0 or out_u_ns > 0)
+                telemetry["p_tk"] = p_u_ns
+                telemetry["th_tk"] = th_u_ns
+                telemetry["out_tk"] = out_u_ns
             content_value = full_text + safety_html
             message_obj = {"role": "assistant", "content": content_value if content_value else None}
             if reasoning_text and not strip_thoughts:

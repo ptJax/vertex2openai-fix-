@@ -312,7 +312,7 @@ class AppState:
                 norm = norm.rsplit("/", 1)[-1]
             import re as _re
             while True:
-                stripped = _re.sub(r"-(?:search|think-(?:minimal|low|medium|high|off|none))$", "", norm)
+                stripped = _re.sub(r"-(?:search|think-(?:minimal|low|medium|high|xhigh|off|none))$", "", norm)
                 if stripped == norm:
                     break
                 norm = stripped

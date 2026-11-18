@@ -203,6 +203,38 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(json.loads(response.body)["done"])
         self.assertFalse(buf.fully_delivered)
 
+    async def test_中途错误支持游标续传而普通重试新建轮次(self):
+        async def failed_body():
+            yield 'data: {"choices":[{"delta":{"content":"部分回复"}}]}\n\n'
+            yield 'data: {"error":{"message":"本地故障"}}\n\n'
+            yield r.DONE_FRAME
+
+        async def success_body():
+            yield 'data: {"choices":[{"delta":{"content":"新回复"}}]}\n\n'
+            yield r.DONE_FRAME
+
+        call = AsyncMock(side_effect=[StreamingResponse(failed_body()), StreamingResponse(success_body())])
+        with patch.object(routes, "_call_upstream", call):
+            first = await routes._resumable_stream(self.request, self.model, "本地测试")
+            self.assertIn("部分回复", await read_response(first))
+            stream_id = first.headers["X-Resume-Id"]
+            failed = await self.store.get(stream_id)
+            self.assertEqual(failed.status, "error")
+            self.assertEqual(failed.byte_size, len("".join(failed.events).encode("utf-8")))
+            self.request.headers["last-event-id"] = "0"
+            replay = await routes._resumable_stream(self.request, self.model, "本地测试")
+            self.assertEqual(replay.headers["X-Resumable-Replay"], "1")
+            remaining = await read_response(replay)
+            self.assertNotIn("部分回复", remaining)
+            self.assertIn("本地故障", remaining)
+            self.assertIn("[DONE]", remaining)
+            self.assertEqual(call.await_count, 1)
+            self.request.headers.clear()
+            retry = await routes._resumable_stream(self.request, self.model, "本地测试")
+            self.assertIn("新回复", await read_response(retry))
+            self.assertNotEqual((await self.store.get(stream_id)).attempt_id, failed.attempt_id)
+            self.assertEqual(call.await_count, 2)
+
     async def test_非流式日志区分等待重放及断线后后台落缓冲(self):
         self.model.stream = False
         entered = asyncio.Event()
