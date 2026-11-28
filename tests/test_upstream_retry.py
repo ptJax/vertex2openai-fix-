@@ -132,7 +132,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
     def test_aiohttp选项不重复传递超时(self):
         with patch.object(http_options, "_HAS_AIOHTTP", True):
             options = http_options.get_http_options()
-        self.assertEqual(options.timeout, 600_000)
+        self.assertEqual(options.timeout, 1_800_000)
         self.assertNotIn("timeout", options.async_client_args)
 
     def test_图片历史恢复真实签名及缓存缺失时的哨兵(self):

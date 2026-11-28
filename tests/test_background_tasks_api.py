@@ -9,14 +9,18 @@ import unittest
 
 
 SCRIPT = r'''
-import asyncio, json, os, sys
+import asyncio, json, os, sqlite3, sys
 from html.parser import HTMLParser
 from collections import Counter
 from unittest.mock import AsyncMock, patch
 sys.path.insert(0, sys.argv[1])
 import main, model_loader
 from fastapi.testclient import TestClient
-from resumable import pump_stream, resumable_store
+from call_tracker import CallTraceTracker
+from live_tracker import live_tracker
+from metrics_store import metrics_store
+from models import OpenAIRequest
+from resumable import DetachedRequest, pump_stream, resumable_store
 
 async def seed():
     records = []
@@ -33,6 +37,7 @@ async def seed():
 with patch.object(model_loader, 'refresh_models_config_cache', AsyncMock(return_value=True)):
     with TestClient(main.app) as client:
         assert client.get('/api/tasks').status_code == 401
+        assert client.post('/api/live/missing/abort').status_code == 401
         assert client.get('/api/records').status_code == 401
         assert client.post('/api/records/clear').status_code == 401
         assert client.post('/api/tasks/fixture-one/cancel', json={'attempt_id': 'unknown'}).status_code == 401
@@ -51,10 +56,11 @@ with patch.object(model_loader, 'refresh_models_config_cache', AsyncMock(return_
                     self.tabs.append(attrs['data-tab'])
         parser = DashboardParser()
         parser.feed(html)
-        assert parser.tabs == ['overview', 'channel', 'params', 'tasks', 'logs']
+        assert parser.tabs == ['overview', 'channel', 'params', 'tasks', 'logs'] * 2
         assert all(count == 1 for count in Counter(parser.ids).values()), '控制台存在重复控件 ID'
-        assert '后台任务' in html and 'repeat(5,minmax(0,1fr))' in html
-        assert '调用记录' in html and 'pane-logs-term' in parser.ids
+        assert '后台任务' in html and 'panel-tasks' in parser.ids
+        assert '调用记录' in html and 'logsSubTerminal' in parser.ids
+        assert client.get('/static/app.js').status_code == 200
         assert '首包产出前若前端主动停止' not in html
         first, second = client.portal.call(seed)
         async def add_private_error():
@@ -80,7 +86,28 @@ with patch.object(model_loader, 'refresh_models_config_cache', AsyncMock(return_
         assert created and replacement.attempt_id != first['attempt_id']
         stale = client.post('/api/tasks/fixture-one/cancel', json={'attempt_id': first['attempt_id']})
         assert stale.status_code == 409 and replacement.status == 'running'
-print('管理接口鉴权、单任务停止、重复操作及旧轮次保护检查通过。')
+
+        async def bind_live(identity):
+            buf = await resumable_store.get(identity)
+            tracker = CallTraceTracker(OpenAIRequest(model=buf.model, messages=[]), 'express')
+            detached = DetachedRequest(None, buf)
+            live_tracker.register_cancel_callback(tracker.req_id, detached.cancel_from_console)
+            return tracker
+
+        tracker = client.portal.call(bind_live, second['id'])
+        assert client.post(f'/api/live/{tracker.req_id}/abort').status_code == 200
+        assert client.post(f'/api/live/{tracker.req_id}/abort').status_code == 404
+        stopped = {task['id']: task for task in client.get('/api/tasks').json()['tasks']}
+        assert stopped[second['id']]['status_code'] == 499
+        assert stopped[first['id']]['status'] == 'running'
+        tracker.finalize_error(502, '敏感异常原文示例')
+        records = client.get('/api/records').json()['records']
+        with sqlite3.connect(metrics_store.db_path) as db:
+            payload, = db.execute('SELECT payload_json FROM call_records').fetchone()
+        assert '敏感异常原文示例' not in payload
+        assert '敏感异常原文示例' not in json.dumps(records, ensure_ascii=False)
+        assert 'HTTP 502' in payload
+print('管理接口鉴权、按轮次停止、实况中止和统计落盘检查通过。')
 '''
 
 

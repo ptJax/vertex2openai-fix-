@@ -487,7 +487,7 @@ class ResumableStore:
             await buf.expire_if_stalled()
             if buf.done:
                 return "finished"
-            buf.phase = "已手动停止"
+            buf.phase = DetachedRequest.MANUAL_STOP_PHASE
             await buf.fail("后台任务已由控制台停止。", 499, "cancelled")
             return "cancelled"
 
@@ -580,12 +580,22 @@ resumable_store = ResumableStore()
 class DetachedRequest:
     """前端断连不传递给上游；任务结束后才停止后续调用或重试。"""
 
+    MANUAL_STOP_PHASE = "已手动停止"
+
     def __init__(self, request: Any, buf: Optional[ResumableBuffer] = None):
         self._request = request
         self._buf = buf
 
     async def is_disconnected(self) -> bool:
         return self._buf is not None and self._buf.done
+
+    async def cancel_from_console(self) -> str:
+        if self._buf is None:
+            return "missing"
+        return await resumable_store.cancel(self._buf.id, self._buf.attempt_id)
+
+    def was_stopped_from_console(self) -> bool:
+        return self._buf is not None and self._buf.phase == self.MANUAL_STOP_PHASE
 
     def __getattr__(self, item):
         return getattr(self._request, item)

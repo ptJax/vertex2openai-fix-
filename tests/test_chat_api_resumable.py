@@ -203,6 +203,22 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(json.loads(response.body)["done"])
         self.assertFalse(buf.fully_delivered)
 
+    async def test_非流式轮询交付结果和上游状态码(self):
+        ready, _ = await self.store.create_if_absent("poll-json", kind="json")
+        await ready.finish(payload={"choices": []}, status_code=200)
+        result = await routes.resumable_poll(ready.id, self.request, "本地测试", 0, 200, 0)
+        data = json.loads(result.body)
+        self.assertEqual((data["status_code"], data["payload"], data["done"]), (200, {"choices": []}, True))
+        self.assertTrue(ready.fully_delivered)
+
+        failed, _ = await self.store.create_if_absent("poll-json-error", kind="json")
+        await failed.fail("本地模拟故障", 503, "upstream_error")
+        result = await routes.resumable_poll(failed.id, self.request, "本地测试", 0, 200, 0)
+        data = json.loads(result.body)
+        self.assertEqual(data["status_code"], 503)
+        self.assertEqual(data["payload"]["error"]["type"], "upstream_error")
+        self.assertFalse(failed.fully_delivered)
+
     async def test_中途错误支持游标续传而普通重试新建轮次(self):
         async def failed_body():
             yield 'data: {"choices":[{"delta":{"content":"部分回复"}}]}\n\n'

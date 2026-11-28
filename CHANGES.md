@@ -1,9 +1,63 @@
+## 2026-11-29 控制台 v2 与后台续传合并适配
+
+- 合入上游 `9ab0f19`，启用新版控制台、实况和 SQLite 调用统计。
+- 保留断连后继续生成、900 秒后台总时限和 SDK 流式诊断。实况和后台任务均可停止指定生成轮次。
+- 补齐非流式轮询的结果与状态码。调用记录仅持久化通用异常描述与状态码。
+
 ## 2026-11-19 私有部署流式与调用记录合并适配
 
 - 合入上游 `76d9f48` 共 38 个提交，包括流式帧瘦身、调用记录、用量统计、抗截断回退和模型能力更新。
 - 保留后台续传、900 秒总时限、逐轮停止和 SDK 首块观测。中途失败仍标记为错误，有效游标可读完剩余帧，普通重试会开启新轮次。
 - 缓冲回收优先清理已交付内容。按 UTF-8 帧字节和非流式 JSON 大小计算 64 MiB 软上限。
 - 原始响应采样和调用记录中的异常原文受出站调试开关控制。保留搜索与思考后缀的两种顺序，并按目标型号处理 `xhigh`。
+
+## 2026-11-19 新增 `gemini-4-neon`、模型分类配置驱动与双通道 Function Calling / 思考签名深度修复
+
+### 1. 新增 `gemini-4-neon` & `vertexModels.json` 分类能力驱动（`vertexModels.json`、`app/model_loader.py`、`app/model_capabilities.py`、`app/main.py`、`README.md`）
+- **`gemini-4-neon` 完整适配**：纳入四档思考（`low / medium / high / xhigh`，原生默认 `high`）及一元非流式 / 假流式 `64K`（`65536`）输出上限，与 `gemini-4-hydrogen` 同级；
+- **向后兼容的分类配置架构**：`vertexModels.json` 新增 `categories` 分组与分类级 `capabilities` 声明，同时保留顶层扁平 `models` 列表确保向下兼容；后续新增同类 Gemini 4 机型仅需在对应分类加入模型名即可自动继承 `xhigh` / 一元上限，无需改动 Python 代码；
+- **控制台分组下拉与能力徽章**：`#model-sel` 按分类渲染 `<optgroup>` 分组并新增 `一元上限 64K / 32K` 能力徽章；同步细化生图模型官方宽高比白名单（`gemini-3-pro-image` 10 项、`gemini-3.1-flash-image` 14 项、`gemini-nano-banana-2.1` 15 项）。
+
+### 2. Function Calling、思考签名与结构化输出协议修复（Express SDK & Cookie 双通道）
+- **自定义工具与联网搜索冲突防护（`app/synthetic_wrapper.py`、`app/api_helpers.py`、`app/upstreams/express_sdk.py`、`app/upstreams/cookie_proxy.py`）**：
+  - 新增 `is_builtin_search_tool()`，带有效 `parameters.properties` 的客户端自定义 `search / browse / web_search` 函数不再被误劫持为内置 Google Search；
+  - Express `-search` 后缀请求若已携带 `function_declarations`，自动跳过注入 `google_search`，避免触发 Vertex AI 400（不支持自定义函数与内置搜索同请求混用）；
+  - 抗截断沙箱在 `tool_choice="none"` 且对话历史含工具轮次时保留工具声明并仅允许 `compose_reply`，避免历史校验失败。
+- **流式并行同名工具调用与 `willContinue=false` 收尾帧（`app/message_processing.py`、`app/upstreams/cookie_proxy.py`）**：
+  - 升级 `FunctionCallStreamAssembler.feed()`，支持无 `id` 场景下并行调用同一函数（如同时查多个城市天气）的精准拆包与防误合，同时兼容重复 `name` 收尾帧不产生幽灵空调用；
+  - Cookie `_extract_from_results` 识别显式 `{"willContinue": false}` 收尾帧，同时保留空 `functionCall: {}` 上的 `thoughtSignature` 透传。
+- **工具返回 Pydantic 解包与多模态工具结果（`app/message_processing.py`）**：
+  - 新增 `_extract_tool_response_payload()`，正确解包分段 `ContentPartText / ContentPartImage` 列表，彻底修复对象 `repr()` 泄漏；Express 通道支持将工具返回图片封装为官方 `FunctionResponsePart(inline_data=FunctionResponseBlob(...))`（含安全回退），Cookie 通道保守保持纯文本占位以兼容 `batchGraphql` 协议。
+- **思考签名拓扑、孤儿工具自愈与结构化输出（`app/api_helpers.py`、`app/message_processing.py`、`app/upstreams/cookie_proxy.py`、`app/schema_validation.py`）**：
+  - 禁止将后续文本/思考增量合并到已带 `thought_signature` 的 Part 上；Cookie `signature_only` 块独立追加不再覆盖前序签名；`sanitize_orphan_tool_turns` 降级孤儿调用时同步清空陈旧 `extra_content / reasoning_content` 并保留重复 `tool_call_id` 响应；
+  - Cookie `_cookie_ui_schema` 升级为严格 OpenAPI `Schema` 白名单（支持本地 `$ref` 展开与环保护、可空 `anyOf/oneOf` 折叠、`const` 转 `STRING` `enum`、剥离非法 JSON Schema 键、省略无参 `OBJECT` 的 `parameters`、避免下发未验证的 `propertyOrdering`）；修复 dict 型无名 `tool_choice` 误强制 `ANY`；
+  - Express `response_format={"type": "json_schema"}` 优先使用官方 `response_json_schema`（递归剥离 `$schema`）；Cookie 非生图文本模型补齐 `responseMimeType` + `responseSchema`（仅在显式传 `response_format` 时生效）；
+  - 双通道全链路（含 `apply_prefill_compat` 预填充兼容）支持 OpenAI `role="developer"` 映射至 `system_instruction`（并修复 Cookie 未知角色误映 `model`）；补齐全量安全拦截 `finish_reason`（`PROHIBITED_CONTENT / RECITATION / BLOCKLIST / SPII / IMAGE_SAFETY` → `content_filter`）与 `MALFORMED_*` → `length` 映射；`schema_validation` 兼容大写 OpenAPI 类型名。
+
+### 3. 续传轮询与假流式用量修复（`app/routes/chat_api.py`、`app/api_helpers.py`）
+- **非流式续传轮询返回完整 `payload`（`GET /v1/resumable/{stream_id}`）**：针对 `buf.kind == "json"` 在完成后直接返回 `payload` 与 `status_code`，且仅在实际交付非错误有效 `payload` 后才执行 `mark_delivered()`，解决轮询拿到空 `events: []` 却误标已交付导致同 ID 重试重复调用上游的问题；
+- **Express 假流式支持 `stream_options: {"include_usage": true}`**：`_chunk_openai_response_dict_for_sse` 新增 `include_usage` 参数并在调用处透传 `wants_usage(exp_req_obj)` 与守恒校核后的 `usage`，开启时在 `[DONE]` 前下发 `choices: []` 的 `usage` 帧，关闭时保持原帧序列完全不变。
+
+### 4. 抗截断架构重构：单字段 `compose_reply` + 融合低误杀 `SyntheticTailGuard` + 0 字超限自愈（`app/synthetic_wrapper.py`、`app/message_processing.py`、`app/api_helpers.py`、`app/upstreams/cookie_proxy.py`、`app/main.py`）
+- **源头减负（砍掉冗余 `done` 字段与焦虑元指令）**：
+  - `compose_reply` 精简为**单必填字段 `content`**（Express 在 SDK 支持时采用 `parameters_json_schema + additionalProperties: False`，Cookie 回退标准 `parameters`），彻底消除长文末尾从 `content` 切换到 `,done:true}` 时的闭合悬崖；
+  - 控制提示词精简为极简中性措辞，去除易诱发模型自检复读的 `closing the content string` / `done to true` 字眼。
+- **融合低误杀尾部保护引擎 `SyntheticTailGuard`（Express & Cookie 双通道通用）**：
+  - **根治提前误截断**：流中彻底移除激进的闭合标签（`</div>`）与闭合括号（`]}`）切断规则，多余闭合残片仅在流末（`flush`）且全部括号均未配对时清理；流中通用重复熔断阈值提升至 **`≥12 次 且 ≥600 字`**（1600 字历史回看 + 128 字暂扣尾窗，豁免代码与排版分隔符）；
+  - **精准狙击 4 类实锤跑飞**：
+    1. 未闭合行内反引号超 `100` 字或跨行时**回溯取消保护**（防止乱码里的孤立 `` ` `` 致盲后续检测），并修复单行三反引号 ```` ```x``` ```` 误判；
+    2. 新增 48 字高密度货币/符号乱码检测（`find_symbol_salad`）；
+    3. 新增英文自检句尾粘连孤立闭合括号（`_META_TAIL`，支持 `.!}?)` / `.!»}]` / `.!»?>}]` / `.!》?>}]` 并校验 `}` 孤立未配对防误伤代码）与同义词轮换型恐慌循环检测，首句即可 0 泄漏秒断；
+    4. 新增句末孤立 `}` + `400` 字多语种收尾念叨观察窗（`_stray_close` + `_is_chatter`），念叨即从 `}` 切除，正常正文则原样放行；
+  - **第二次重复调用智能去重 & 截断 JSON 恢复**：`FunctionCallStreamAssembler` 新增流式二次调用前 `40` 字探测（`SAME_DRAFT_PROBE`），自动抑制重复前缀并仅放行新增尾巴；非流式截断字符串 `args` 支持有界内容恢复；中间 `$.content` 分片漏带 `willContinue` 不再提前按 EOF 裁剪或封口；Cookie `_extract_from_results` 严格按 `data == "functionCall"` 区分空收尾帧。
+- **全链路单请求超时提升至 30 分钟（`app/http_options.py`、`app/routes/chat_api.py`、`app/upstreams/cookie_proxy.py`、`app/resumable.py`）**：
+  - 将 Express `HttpOptions.timeout`（同时透传 `X-Server-Timeout`）与 `httpx` 读取超时、Cookie 通道读取超时及非流式续传缓冲等待上限统一由 10 分钟（`600s`）提升至 **30 分钟（`1800s`）**，未完成缓冲兜底清理下限同步放宽至 40 分钟（`2400s`），避免长文写作在 10 分钟整点触发 `504 DEADLINE_EXCEEDED`。
+- **消除假 `max_tokens` 误报 & 0 字思考超限自动重写**：
+  - 主动切除跑飞尾巴后（含流式、假流式、非流式及 Cookie 通道），统一恢复 `finish_reason="stop"`，避免前端误报达上限截断；撤销上游静默断流伪造 `length`；
+  - 控制台调用记录与终端日志透传并明确区分上游真实原因（`MAX_TOKENS` vs `MALFORMED_FUNCTION_CALL`）；
+  - 新增 **0 字正文即耗尽 `MAX_TOKENS`（思考占满上限）自动重写 1 次**：Express 真流式、假流式、非流式下自动追加精简思考提示重写，降低空回复报错率。
+
+---
 
 ## 2026-11-18 流式抗截断（`compose_reply`）`MALFORMED_FUNCTION_CALL` 源头治本与末尾状态栏闭合标签保护
 

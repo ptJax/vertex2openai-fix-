@@ -50,6 +50,7 @@ from synthetic_wrapper import (
     build_emit_tool_declaration,
     create_sandbox_spec,
     extract_synthetic_content,
+    is_builtin_search_tool,
     make_bad_woman_response_id,
     supports_stream_fc_args,
 )
@@ -370,11 +371,12 @@ def classify_tool_traffic(messages: list, tools: Any = None) -> dict:
     for t in (tools or []):
         if not isinstance(t, dict):
             continue
-        fn = t.get("function") if isinstance(t.get("function"), dict) else {}
-        name = str(fn.get("name") or t.get("name") or t.get("type") or "").strip()
-        if name.lower().replace("-", "_") in _BUILTIN_SEARCH_NAMES:
+        if is_builtin_search_tool(t):
             builtin_search = True
-        elif name:
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else {}
+        name = str(fn.get("name") or t.get("name") or "").strip()
+        if name:
             custom_names.append(name)
 
     history = False
@@ -390,43 +392,137 @@ def classify_tool_traffic(messages: list, tools: Any = None) -> dict:
 _SCHEMA_TYPES = {
     "object": "OBJECT", "array": "ARRAY", "string": "STRING",
     "integer": "INTEGER", "number": "NUMBER", "boolean": "BOOLEAN",
-    "null": "NULL",
+}
+
+_COOKIE_SCHEMA_SCALAR_KEYS = {
+    "format", "title", "description", "nullable", "pattern",
+    "minimum", "maximum", "minLength", "maxLength",
+    "minItems", "maxItems", "minProperties", "maxProperties",
 }
 
 
-def _cookie_ui_schema(schema: Any) -> Any:
+def _resolve_local_schema_ref(ref: str, root: dict) -> Optional[dict]:
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    curr: Any = root
+    for seg in ref[2:].split("/"):
+        seg = seg.replace("~1", "/").replace("~0", "~")
+        if isinstance(curr, dict) and seg in curr:
+            curr = curr[seg]
+        else:
+            return None
+    return curr if isinstance(curr, dict) else None
+
+
+def _is_null_schema(node: Any) -> bool:
+    if not isinstance(node, dict):
+        return False
+    t = node.get("type")
+    return isinstance(t, str) and t.lower() == "null"
+
+
+def _cookie_ui_schema(schema: Any, _root: Optional[dict] = None, _seen_refs: Optional[set] = None) -> Any:
+    """将标准 JSON Schema 安全转换为 batchGraphql 严格 OpenAPI Schema（白名单字段 + $ref 展开 + nullable anyOf 折叠）。"""
     if not isinstance(schema, dict):
         return schema
+    root = _root if _root is not None else schema
+    seen_refs = _seen_refs if _seen_refs is not None else set()
 
-    out = {}
+    if isinstance(schema.get("$ref"), str):
+        ref = schema["$ref"]
+        if ref not in seen_refs:
+            resolved = _resolve_local_schema_ref(ref, root)
+            if resolved is not None:
+                merged = dict(resolved)
+                for k, v in schema.items():
+                    if k != "$ref" and k not in merged:
+                        merged[k] = v
+                return _cookie_ui_schema(merged, root, seen_refs | {ref})
+
+    out: Dict[str, Any] = {}
+
+    # 折叠 Pydantic v2 / OpenAI 常见的可空联合类型 anyOf/oneOf: [T, {"type": "null"}]
+    for union_key in ("anyOf", "oneOf"):
+        branches = schema.get(union_key)
+        if isinstance(branches, list) and branches:
+            non_null = [b for b in branches if not _is_null_schema(b)]
+            had_null = len(non_null) != len(branches)
+            if len(non_null) == 1 and isinstance(non_null[0], dict):
+                folded = dict(non_null[0])
+                for k, v in schema.items():
+                    if k != union_key and k not in folded:
+                        folded[k] = v
+                res = _cookie_ui_schema(folded, root, seen_refs)
+                if isinstance(res, dict) and had_null:
+                    res["nullable"] = True
+                return res
+
     raw_type = schema.get("type")
     if isinstance(raw_type, list):
-        non_null = [t for t in raw_type if str(t).lower() != "null"]
-        raw_type = non_null[0] if non_null else "null"
-        if len(non_null) != len(schema.get("type") or []):
+        non_null_t = [t for t in raw_type if str(t).lower() != "null"]
+        raw_type = non_null_t[0] if non_null_t else "string"
+        if len(non_null_t) != len(schema.get("type") or []):
             out["nullable"] = True
     if not raw_type:
         if isinstance(schema.get("properties"), dict):
             raw_type = "object"
         elif "items" in schema:
             raw_type = "array"
+        elif "const" in schema:
+            cv = schema["const"]
+            if isinstance(cv, bool):
+                raw_type = "boolean"
+            elif isinstance(cv, int):
+                raw_type = "integer"
+            elif isinstance(cv, float):
+                raw_type = "number"
+            else:
+                raw_type = "string"
+        elif isinstance(schema.get("enum"), list) and schema["enum"]:
+            raw_type = "string"
     if raw_type:
-        out["type"] = _SCHEMA_TYPES.get(str(raw_type).lower(), str(raw_type).upper())
+        mapped_t = _SCHEMA_TYPES.get(str(raw_type).lower())
+        if mapped_t:
+            out["type"] = mapped_t
 
+    if "const" in schema and "enum" not in schema and out.get("type") == "STRING":
+        out["enum"] = [str(schema["const"])]
+
+    prop_names: set[str] = set()
     for key, value in schema.items():
-        if key in ("type", "$schema"):
-            continue
-        if key == "additionalProperties" and isinstance(value, bool):
-            continue
         if key == "properties" and isinstance(value, dict):
-            out[key] = [{"key": name, "value": _cookie_ui_schema(child)}
-                        for name, child in value.items()]
-        elif key in {"items", "additionalProperties", "not"} and isinstance(value, dict):
-            out[key] = _cookie_ui_schema(value)
-        elif key in {"oneOf", "anyOf", "allOf", "prefixItems"} and isinstance(value, list):
-            out[key] = [_cookie_ui_schema(item) for item in value]
-        else:
+            prop_names = set(value.keys())
+            out["properties"] = [
+                {"key": name, "value": _cookie_ui_schema(child, root, seen_refs)}
+                for name, child in value.items()
+            ]
+        elif key == "items" and isinstance(value, dict):
+            out["items"] = _cookie_ui_schema(value, root, seen_refs)
+        elif key in ("anyOf", "oneOf") and isinstance(value, list):
+            non_null_b = [b for b in value if not _is_null_schema(b)]
+            if len(non_null_b) != len(value):
+                out["nullable"] = True
+            if non_null_b:
+                out["anyOf"] = [_cookie_ui_schema(item, root, seen_refs) for item in non_null_b]
+        elif key == "enum" and isinstance(value, list):
+            # Vertex OpenAPI Schema 仅允许在 STRING 类型上使用 enum
+            if out.get("type") == "STRING":
+                out["enum"] = [str(v) for v in value]
+        elif key == "required" and isinstance(value, list):
+            out["required"] = [str(r) for r in value if isinstance(r, str)]
+        elif key in _COOKIE_SCHEMA_SCALAR_KEYS:
             out[key] = value
+
+    if "required" in out:
+        if prop_names:
+            filtered_req = [r for r in out["required"] if r in prop_names]
+            if filtered_req:
+                out["required"] = filtered_req
+            else:
+                out.pop("required", None)
+        else:
+            out.pop("required", None)
+
     return out
 
 
@@ -449,17 +545,22 @@ def _build_function_declarations(tools: Any) -> tuple[list[dict], bool]:
     for tool in tools or []:
         if not isinstance(tool, dict):
             continue
+        if is_builtin_search_tool(tool):
+            builtin_search = True
+            continue
         name = _normalized_tool_name(tool)
         if not name:
-            continue
-        if _is_builtin_search_name(name):
-            builtin_search = True
             continue
         fn = _tool_function(tool)
         declaration = {"name": name}
         if fn.get("description") is not None:
             declaration["description"] = fn["description"]
-        declaration["parameters"] = _cookie_ui_schema(fn.get("parameters") or {"type": "object"})
+        raw_params = fn.get("parameters")
+        if isinstance(raw_params, dict):
+            converted = _cookie_ui_schema(raw_params)
+            # Vertex OpenAPI Schema 对无参 OBJECT 建议省略 parameters，避免空 properties 触发 400
+            if isinstance(converted, dict) and (converted.get("properties") or converted.get("type") != "OBJECT"):
+                declaration["parameters"] = converted
         declarations.append(declaration)
     return declarations, builtin_search
 
@@ -477,14 +578,19 @@ def _build_tool_config(tool_choice: Any, function_names: list[str]) -> Optional[
             mode, allowed = "AUTO", None
     elif isinstance(tool_choice, dict):
         name = _normalized_tool_name(tool_choice)
-        if name and _is_builtin_search_name(name):
-            mode, allowed = "ANY", None
-        elif name and name in function_names:
+        t_type = str(tool_choice.get("type") or "").strip().lower()
+        if name and name in function_names:
             mode, allowed = "ANY", [name]
+        elif name and _is_builtin_search_name(name):
+            mode, allowed = "ANY", None
         elif name:
             mode, allowed = "AUTO", None
-        else:
+        elif t_type == "none":
+            mode, allowed = "NONE", None
+        elif t_type in ("required", "any"):
             mode, allowed = "ANY", (function_names or None)
+        else:
+            mode, allowed = "AUTO", None
     else:
         mode, allowed = "AUTO", None
 
@@ -660,7 +766,7 @@ def _convert_messages_to_contents(
     for msg in messages:
         role = msg.role
         content = msg.content
-        if role == "system":
+        if role in ("system", "developer"):
             if isinstance(content, str):
                 system_parts.append(content)
             else:
@@ -770,7 +876,7 @@ def _convert_messages_to_contents(
             contents.append({"role": "model", "parts": parts})
             continue
 
-        gemini_role = "user" if role == "user" else "model"
+        gemini_role = "model" if role in ("assistant", "model") else "user"
         is_model_turn = (gemini_role == "model")
         parts = (_ordinary_wire_parts_from_extra(msg)
                  if is_model_turn else None)
@@ -883,18 +989,12 @@ def _build_batch_graphql_body(
         if "nano-banana" in (model_name or "").lower():
             gen_config["mediaResolution"] = "MEDIA_RESOLUTION_HIGH"
     else:
-        if "temperature" in allowed:
-            tv = request.temperature if request.temperature is not None else settings.get("default_temperature")
-            if tv is not None:
-                gen_config["temperature"] = tv
-        if "top_p" in allowed:
-            pv = request.top_p if request.top_p is not None else settings.get("default_top_p")
-            if pv is not None:
-                gen_config["topP"] = pv
+        if "temperature" in allowed and request.temperature is not None:
+            gen_config["temperature"] = request.temperature
+        if "top_p" in allowed and request.top_p is not None:
+            gen_config["topP"] = request.top_p
         if "max_output_tokens" in allowed:
             mv = request.max_tokens if request.max_tokens is not None else getattr(request, "max_completion_tokens", None)
-            if mv is None:
-                mv = settings.get("default_max_tokens")
             if mv is not None:
                 _fake_on_c = bool(app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED))
                 _is_real_stream_c = bool(getattr(request, "stream", False) and not _fake_on_c)
@@ -905,6 +1005,24 @@ def _build_batch_graphql_body(
         thinking_config = _build_thinking_config(model_name, request, prefill_active=prefill_active)
         if thinking_config:
             gen_config["thinkingConfig"] = thinking_config
+
+        if getattr(request, "response_format", None) is not None:
+            fmt = request.response_format
+            fmt_type = fmt.get("type", "") if isinstance(fmt, dict) else getattr(fmt, "type", "")
+            if fmt_type == "json_object":
+                gen_config["responseMimeType"] = "application/json"
+            elif fmt_type == "json_schema":
+                gen_config["responseMimeType"] = "application/json"
+                json_schema_obj = fmt.get("json_schema") if isinstance(fmt, dict) else getattr(fmt, "json_schema", None)
+                schema = (
+                    json_schema_obj.get("schema")
+                    if isinstance(json_schema_obj, dict)
+                    else getattr(json_schema_obj, "schema", None)
+                )
+                if isinstance(schema, dict) and schema:
+                    converted_schema = _cookie_ui_schema(schema)
+                    if isinstance(converted_schema, dict) and converted_schema:
+                        gen_config["responseSchema"] = converted_schema
 
     _want_scores = bool(app_state.get_setting("safety_score", app_config.SAFETY_SCORE))
     _threshold = "BLOCK_NONE" if _want_scores else "OFF"
@@ -941,7 +1059,12 @@ def _build_batch_graphql_body(
         declarations = []
 
     choice_name = _normalized_tool_name(request.tool_choice) if isinstance(request.tool_choice, dict) else ""
-    forced_search = bool(choice_name and _is_builtin_search_name(choice_name))
+    declared_custom_names = {item["name"] for item in declarations}
+    forced_search = bool(
+        choice_name
+        and choice_name not in declared_custom_names
+        and _is_builtin_search_name(choice_name)
+    )
     tools_disabled = isinstance(request.tool_choice, str) and request.tool_choice.lower() == "none"
     _wants_search = (force_search or declared_search or forced_search
                      or (hasattr(request, 'model') and request.model.endswith("-search")))
@@ -1069,13 +1192,66 @@ def _is_thought_part(part: dict) -> bool:
     return bool(t)
 
 
-def _summ_obj(obj: dict, width: int = 2000) -> str:
+_DEBUG_OPAQUE_KEYS = frozenset({
+    "data",
+    "thoughtSignature",
+    "thought_signature",
+    "continuation_token",
+    "continuationToken",
+})
+
+
+def _compact_debug_obj(val: Any, _depth: int = 0) -> Any:
+    """递归精简调试对象：折叠 Base64/签名并首尾节选长正文，完整保留尾部 finishReason / usageMetadata / safetyRatings。"""
+    if _depth > 8:
+        return "<嵌套过深已省略>"
+    if isinstance(val, dict):
+        out = {}
+        for k, v in val.items():
+            if k == "sdk_http_response" and isinstance(v, dict):
+                headers = v.get("headers")
+                req_id = ""
+                if isinstance(headers, dict):
+                    for hk, hv in headers.items():
+                        if str(hk).lower() == "x-goog-request-id":
+                            req_id = str(hv)
+                            break
+                if req_id:
+                    out["request_id"] = req_id
+                continue
+            if k in _DEBUG_OPAQUE_KEYS and isinstance(v, str) and len(v) > 40:
+                out[k] = f"<已省略 {len(v)} 字符>"
+                continue
+            out[k] = _compact_debug_obj(v, _depth + 1)
+        return out
+    if isinstance(val, list):
+        if len(val) > 12:
+            head_items = [_compact_debug_obj(x, _depth + 1) for x in val[:6]]
+            tail_items = [_compact_debug_obj(x, _depth + 1) for x in val[-3:]]
+            return head_items + [f"<已省略 {len(val) - 9} 项>"] + tail_items
+        return [_compact_debug_obj(x, _depth + 1) for x in val]
+    if isinstance(val, str) and len(val) > 220:
+        omitted = len(val) - 180
+        return f"{val[:90]} …[已省略 {omitted} 字]… {val[-90:]}"
+    return val
+
+
+def _summ_obj(obj: dict, width: int = 4000) -> str:
+    compacted = _compact_debug_obj(obj)
     try:
-        s = json.dumps(obj, ensure_ascii=False)
+        s = json.dumps(compacted, ensure_ascii=False)
     except Exception:
-        s = str(obj)
-    s = re.sub(r'"(data|thoughtSignature)":\s*"[A-Za-z0-9+/=_-]{64,}"', r'"\1": "<长Base64已省略>"', s)
-    return s[:width] + ("…" if len(s) > width else "")
+        s = str(compacted)
+    s = re.sub(
+        r'"(data|thoughtSignature|thought_signature|continuation_token|continuationToken)":\s*"[A-Za-z0-9+/=_-]{40,}"',
+        r'"\1": "<长Base64已省略>"',
+        s,
+    )
+    if len(s) <= width:
+        return s
+    head = max(400, int(width * 0.55))
+    tail = max(400, width - head - 24)
+    return f"{s[:head]} …[总长超限，已省略中间 {len(s) - head - tail} 字]… {s[-tail:]}"
 
 
 class _RawSampler:
@@ -1163,7 +1339,15 @@ def _extract_from_results(obj: dict):
                     fc_args = function_call.get("args") if isinstance(function_call.get("args"), dict) else {}
                     fc_partial = function_call.get("partialArgs") if isinstance(function_call.get("partialArgs"), list) else []
                     fc_wc = bool(function_call.get("willContinue"))
-                    if fc_name or fc_args or fc_partial or fc_wc:
+                    has_oneof_disc = "data" in part
+                    fc_explicit_end = (
+                        function_call.get("willContinue") is False
+                        and not text
+                        and not _is_thought_part(part)
+                        and not part.get("inlineData")
+                        and (part.get("data") == "functionCall" if has_oneof_disc else True)
+                    )
+                    if fc_name or fc_args or fc_partial or fc_wc or fc_explicit_end:
                         yield ("function_call", {
                             "id": str(function_call.get("id") or "").strip() or None,
                             "name": fc_name,
@@ -1228,10 +1412,28 @@ def _extract_studio_usage_detail(usage_meta: dict | None) -> tuple[int, int, int
     return p, th, out_c, t
 
 
+def _extract_studio_cached_tokens(usage_meta: dict | None, prompt_tokens: int = 0) -> int:
+    """提取 Studio(Cookie) 通道隐式前缀缓存命中 Token 数（cachedContentTokenCount）。"""
+    usage_meta = usage_meta or {}
+    raw = usage_meta.get("cachedContentTokenCount")
+    if raw is None:
+        raw = usage_meta.get("cached_content_token_count")
+    try:
+        c = max(0, int(raw or 0))
+    except (TypeError, ValueError):
+        c = 0
+    if prompt_tokens > 0 and c > prompt_tokens:
+        c = prompt_tokens
+    return c
+
+
 def _map_usage(usage_meta: dict | None) -> dict:
     p, th, out_c, t = _extract_studio_usage_detail(usage_meta)
+    cached = _extract_studio_cached_tokens(usage_meta, p)
     comp = out_c + th
     res: dict = {"prompt_tokens": p, "completion_tokens": comp, "total_tokens": t}
+    if cached > 0:
+        res["prompt_tokens_details"] = {"cached_tokens": cached}
     if th > 0:
         res["completion_tokens_details"] = {"reasoning_tokens": th}
     return res
@@ -1240,10 +1442,12 @@ def _map_usage(usage_meta: dict | None) -> dict:
 def _record_studio_usage(usage_meta: dict | None) -> dict:
     """将 Studio(Cookie) 通道返回的 usageMetadata 计入全局算力统计（无 token 时仅计成功次数）。"""
     p_tk, th_tk, out_tk, t_tk = _extract_studio_usage_detail(usage_meta)
+    cached_tk = _extract_studio_cached_tokens(usage_meta, p_tk)
     comp_tk = th_tk + out_tk
     if p_tk > 0 or comp_tk > 0:
-        stats.add_tokens(p_tk, comp_tk)
-        print(f"💰 [Studio 算力统计] 输入: {p_tk} | 思考: {th_tk} | 正文: {out_tk} | 总计: {t_tk} Tokens")
+        stats.add_tokens(p_tk, comp_tk, cached_tokens=cached_tk)
+        _c_note = f" (缓存命中: {cached_tk})" if cached_tk > 0 else ""
+        print(f"💰 [Studio 算力统计] 输入: {p_tk}{_c_note} | 思考: {th_tk} | 正文: {out_tk} | 总计: {t_tk} Tokens")
     else:
         stats.add_success()
     return _map_usage(usage_meta)
@@ -1265,7 +1469,7 @@ def _append_merged_ordinary_meta(
         and order_list[-1].get("index") == len(ordinary_list) - 1
         and kind in ("text", "thought")
         and ordinary_list[-1].get("kind") == kind
-        and not (ordinary_list[-1].get("thought_signature") and metadata.get("thought_signature"))
+        and not ordinary_list[-1].get("thought_signature")
     ):
         prev = ordinary_list[-1]
         add_txt = metadata.get("text") or ""
@@ -1643,10 +1847,14 @@ async def _collect_full_response_once(
             tail_text = fc_assembler.flush_synthetic_tail()
             if tail_text:
                 synth_text += tail_text
+            synth_extra_halted: list[str] = []
             for c_item in fc_assembler.flush():
                 if synth_tool_name and c_item.get("name") == synth_tool_name:
                     synth_text += extract_synthetic_content(
-                        c_item.get("args"), emit_tool_name=synth_tool_name, prefill_text=synth_prefill
+                        c_item.get("args"),
+                        emit_tool_name=synth_tool_name,
+                        prefill_text=synth_prefill,
+                        halted_out=synth_extra_halted,
                     )
             if synth_text or fc_assembler.synthetic_hit:
                 full_text = synth_text
@@ -1674,13 +1882,15 @@ async def _collect_full_response_once(
             if fatal_error:
                 full_text += f"\n\n[Studio 中途报错] {fatal_error}"
 
+            _fake_fin_r = "stop" if (fc_assembler.synthetic_halted or bool(synth_extra_halted)) else _map_finish_reason(finish_raw)
             return {
                 "kind": "ok",
                 "full_text": full_text + safety_html,
                 "raw_body_len": len(full_text),
                 "unary_elapsed": post_elapsed,
                 "reasoning_text": "" if strip_thoughts else reasoning_text,
-                "finish_reason": _map_finish_reason(finish_raw),
+                "finish_reason": _fake_fin_r,
+                "raw_finish_reason": str(finish_raw or ""),
                 "usage_meta": usage_meta,
             }
 
@@ -1743,7 +1953,11 @@ class CookieProxyUpstream(BaseUpstream):
         _tool_info = classify_tool_traffic(request_obj.messages, request_obj.tools)
         force_builtin_search = bool(_tool_info["builtin_search"])
         _choice_name = _normalized_tool_name(request_obj.tool_choice) if isinstance(request_obj.tool_choice, dict) else ""
-        _forced_search = bool(_choice_name and _is_builtin_search_name(_choice_name))
+        _forced_search = bool(
+            _choice_name
+            and _choice_name not in set(_tool_info["custom_names"])
+            and _is_builtin_search_name(_choice_name)
+        )
         native_custom_tools = bool(_tool_info["custom_names"] or _tool_info["history"])
 
         model_display = (request_obj.model or "").strip()
@@ -1798,7 +2012,7 @@ class CookieProxyUpstream(BaseUpstream):
         sandbox_spec.has_prefill = bool(prefill_active)
 
         client_kwargs = {
-            "timeout": httpx.Timeout(connect=30.0, read=600.0, write=30.0, pool=10.0),
+            "timeout": httpx.Timeout(connect=30.0, read=1800.0, write=30.0, pool=10.0),
             "follow_redirects": True,
         }
         if app_config.PROXY_URL:
@@ -1953,14 +2167,17 @@ class CookieProxyUpstream(BaseUpstream):
                     yield _make_openai_chunk(response_id, model_display, reasoning_content=res["reasoning_text"])
                 yield _make_openai_chunk(response_id, model_display, content=full_text or " ")
                 p_u, th_u, out_u, _ = _extract_studio_usage_detail(res.get("usage_meta"))
+                c_u = _extract_studio_cached_tokens(res.get("usage_meta"), p_u)
                 usage = _record_studio_usage(res.get("usage_meta"))
                 fin_r = res.get("finish_reason", "stop")
                 if telemetry is not None:
                     telemetry["gen_time"] = float(res.get("unary_elapsed") or 0.0)
                     telemetry["finish_reason"] = fin_r
+                    telemetry["raw_finish_reason"] = str(res.get("raw_finish_reason") or "")
                     telemetry["out_chars"] = len(full_text)
                     telemetry["has_usage"] = bool(p_u > 0 or th_u > 0 or out_u > 0)
                     telemetry["p_tk"] = p_u
+                    telemetry["cached_tk"] = c_u
                     telemetry["th_tk"] = th_u
                     telemetry["out_tk"] = out_u
                 if want_usage:
@@ -2102,7 +2319,8 @@ class CookieProxyUpstream(BaseUpstream):
                                     tool_call_index += 1
                                     got_tool_call = True
                                 if fc_assembler.synthetic_halted:
-                                    print(f"🛑 [Studio 抗截断保护] 检测到 {base_model_name} 工具闭合溢出特征，已平滑切除并立即断开上游流。")
+                                    _ck_h_reason = fc_assembler.synthetic_halt_reason or "闭合溢出"
+                                    print(f"🛑 [Studio 抗截断保护] 检测到 {base_model_name} 触发熔断（{_ck_h_reason}），已平滑切除并立即断开上游流。")
                                     break
 
                             elif status == "thought_signature":
@@ -2120,9 +2338,19 @@ class CookieProxyUpstream(BaseUpstream):
                                         if not image_signature_store.get(ib):
                                             image_signature_store.put(ib, signature)
                                 if signature:
-                                    if stream_ordinary_metadata:
+                                    p_kind = data.get("part_kind")
+                                    can_attach_prev = (
+                                        p_kind in ("text", "thought")
+                                        and bool(stream_ordinary_metadata)
+                                        and bool(stream_part_order)
+                                        and stream_part_order[-1].get("type") == "ordinary"
+                                        and stream_part_order[-1].get("index") == len(stream_ordinary_metadata) - 1
+                                        and stream_ordinary_metadata[-1].get("kind") == p_kind
+                                        and not stream_ordinary_metadata[-1].get("thought_signature")
+                                    )
+                                    if can_attach_prev:
                                         stream_ordinary_metadata[-1]["thought_signature"] = _encode_wire_signature(signature)
-                                    elif data.get("part_kind") == "signature_only":
+                                    else:
                                         _append_merged_ordinary_meta(
                                             stream_ordinary_metadata,
                                             stream_part_order,
@@ -2252,6 +2480,7 @@ class CookieProxyUpstream(BaseUpstream):
                             except Exception:
                                 pass
 
+                    had_unclosed_synth = fc_assembler.has_unclosed_synthetic()
                     rem_synth = fc_assembler.flush_synthetic_tail()
                     rem_sig = fc_assembler.pop_synth_signature()
                     if rem_synth or rem_sig:
@@ -2352,6 +2581,12 @@ class CookieProxyUpstream(BaseUpstream):
                                 google["thought_signature_part"] = last_signed["kind"]
                             final_extra = {"google": google}
 
+                    silent_eof_warning = bool(
+                        not finish_raw
+                        and not got_tool_call
+                        and not fc_assembler.synthetic_halted
+                        and had_unclosed_synth
+                    )
                     final_fr_stream = (
                         "tool_calls"
                         if got_tool_call
@@ -2386,10 +2621,12 @@ class CookieProxyUpstream(BaseUpstream):
                             telemetry["gen_time"] = max(0.0, stream_end_t0 - stream_req_t0)
                         telemetry["saw_thought_stream"] = saw_thought_stream
                         telemetry["finish_reason"] = final_fr_stream
+                        telemetry["raw_finish_reason"] = str(finish_raw or "")
                         telemetry["tool_calls"] = bool(got_tool_call)
                         telemetry["out_chars"] = stream_out_chars
                         telemetry["has_usage"] = bool(p_u_s > 0 or th_u_s > 0 or out_u_s > 0)
                         telemetry["p_tk"] = p_u_s
+                        telemetry["cached_tk"] = _extract_studio_cached_tokens(usage_meta, p_u_s)
                         telemetry["th_tk"] = th_u_s
                         telemetry["out_tk"] = out_u_s
                     if want_usage:
@@ -2399,7 +2636,16 @@ class CookieProxyUpstream(BaseUpstream):
                     elapsed = time.time() - start_time
                     if debug_outbound:
                         print(f"🔎 [Studio 尾包原始结构] {sampler.dump()}")
-                    print(f"✅ [Studio] {base_model_name} | 流式传输顺利完毕 | 耗时 {elapsed:.1f}s")
+                    if fc_assembler.synthetic_halted:
+                        _ck_h_fin = fc_assembler.synthetic_halt_reason or "闭合溢出"
+                        print(f"⚠️ [Studio] {base_model_name} | 抗截断保护提前收口（{_ck_h_fin}）| 耗时 {elapsed:.1f}s")
+                    elif silent_eof_warning:
+                        print(f"⚠️ [Studio] {base_model_name} | 上游静默断流（未收到 finishReason 且 compose_reply 未闭合）| 耗时 {elapsed:.1f}s")
+                    elif final_fr_stream == "length":
+                        _ck_fr_note = f"上游={finish_raw}" if finish_raw else "上游=length"
+                        print(f"⚠️ [Studio] {base_model_name} | 流式传输中断（{_ck_fr_note}）| 耗时 {elapsed:.1f}s")
+                    else:
+                        print(f"✅ [Studio] {base_model_name} | 流式传输顺利完毕 | 耗时 {elapsed:.1f}s")
 
             return StreamingResponse(stream_generator_once(), media_type="text/event-stream")
 
@@ -2507,9 +2753,10 @@ class CookieProxyUpstream(BaseUpstream):
                         )
                     elif event_type == "thought":
                         reasoning_text += data
-                        _append_merged_ordinary_meta(
-                            ordinary_metadata, part_order, ordinary_part_metadata("thought", data, None)
-                        )
+                        if not strip_thoughts:
+                            _append_merged_ordinary_meta(
+                                ordinary_metadata, part_order, ordinary_part_metadata("thought", data, None)
+                            )
                     elif event_type == "image":
                         img_md = data["markdown"] if isinstance(data, dict) else str(data)
                         img_b = data.get("raw_bytes", b"") if isinstance(data, dict) else b""
@@ -2551,10 +2798,20 @@ class CookieProxyUpstream(BaseUpstream):
                                 if not image_signature_store.get(ib):
                                     image_signature_store.put(ib, sig)
                         if sig:
-                            message_extra = thought_signature_extra(sig, data.get("part_kind"))
-                            if ordinary_metadata:
+                            p_kind = data.get("part_kind")
+                            message_extra = thought_signature_extra(sig, p_kind)
+                            can_attach_prev = (
+                                p_kind in ("text", "thought")
+                                and bool(ordinary_metadata)
+                                and bool(part_order)
+                                and part_order[-1].get("type") == "ordinary"
+                                and part_order[-1].get("index") == len(ordinary_metadata) - 1
+                                and ordinary_metadata[-1].get("kind") == p_kind
+                                and not ordinary_metadata[-1].get("thought_signature")
+                            )
+                            if can_attach_prev:
                                 ordinary_metadata[-1]["thought_signature"] = _encode_wire_signature(sig)
-                            elif data.get("part_kind") == "signature_only":
+                            else:
                                 _append_merged_ordinary_meta(
                                     ordinary_metadata,
                                     part_order,
@@ -2590,10 +2847,14 @@ class CookieProxyUpstream(BaseUpstream):
                 )
                 if tail_sig:
                     message_extra = thought_signature_extra(tail_sig, "text")
+            synth_extra_halted_ns: list[str] = []
             for c_item in fc_assembler.flush():
                 if synth_tool_name and c_item.get("name") == synth_tool_name:
                     extra_s = extract_synthetic_content(
-                        c_item.get("args"), emit_tool_name=synth_tool_name, prefill_text=prefill_text
+                        c_item.get("args"),
+                        emit_tool_name=synth_tool_name,
+                        prefill_text=prefill_text,
+                        halted_out=synth_extra_halted_ns,
                     )
                     if extra_s:
                         synth_text += extra_s
@@ -2643,7 +2904,7 @@ class CookieProxyUpstream(BaseUpstream):
             finish_reason = (
                 "tool_calls"
                 if tool_calls
-                else ("stop" if fc_assembler.synthetic_halted else _map_finish_reason(finish_raw))
+                else ("stop" if (fc_assembler.synthetic_halted or bool(synth_extra_halted_ns)) else _map_finish_reason(finish_raw))
             )
             elapsed = time.time() - start_time
             print(f"✅ [Studio] {base_model_name} | {len(full_text)} 字符 | {elapsed:.1f}s")
@@ -2653,10 +2914,12 @@ class CookieProxyUpstream(BaseUpstream):
             if telemetry is not None:
                 telemetry["gen_time"] = ns_post_elapsed
                 telemetry["finish_reason"] = finish_reason
+                telemetry["raw_finish_reason"] = str(finish_raw or "")
                 telemetry["tool_calls"] = bool(tool_calls)
                 telemetry["out_chars"] = len(full_text)
                 telemetry["has_usage"] = bool(p_u_ns > 0 or th_u_ns > 0 or out_u_ns > 0)
                 telemetry["p_tk"] = p_u_ns
+                telemetry["cached_tk"] = _extract_studio_cached_tokens(usage_meta, p_u_ns)
                 telemetry["th_tk"] = th_u_ns
                 telemetry["out_tk"] = out_u_ns
             content_value = full_text + safety_html
