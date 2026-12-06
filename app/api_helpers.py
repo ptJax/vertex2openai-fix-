@@ -1707,10 +1707,6 @@ async def execute_unified_completion(
             for aux in (t_ab, t_rt):
                 if aux is not None and not aux.done():
                     aux.cancel()
-                    try:
-                        await aux
-                    except (asyncio.CancelledError, Exception):
-                        pass
 
     async def _sleep_or_abort(seconds: float, allow_retry: bool = True) -> str:
         """等待退避时间；返回 'abort' | 'retry' | 'none'。"""
@@ -1734,10 +1730,6 @@ async def execute_unified_completion(
             for aux in (t_ab, t_rt):
                 if aux is not None and not aux.done():
                     aux.cancel()
-                    try:
-                        await aux
-                    except (asyncio.CancelledError, Exception):
-                        pass
 
     class _AbortAwareRequest:
         def __init__(self, inner: Any):
