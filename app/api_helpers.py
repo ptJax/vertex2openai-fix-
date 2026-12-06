@@ -25,7 +25,7 @@ from runtime_state import app_state
 from schema_validation import SchemaValidationError, validate_request_schemas
 from logger import stats, call_recorder
 from live_tracker import live_tracker
-from resumable import DetachedRequest, is_real_output_frame
+from resumable import DetachedRequest
 from error_utils import (
     get_retry_settings,
     _mask_key_short,
@@ -43,6 +43,8 @@ from call_tracker import (
     _um_get_int,
     _extract_raw_usage_fields,
     _extract_cached_tokens,
+    _extract_initial_prompt_tokens,
+    _build_openai_usage_dict,
     _reconcile_usage_counts,
     _extract_usage_detail,
     _extract_usage,
@@ -52,6 +54,7 @@ from call_tracker import (
     _chunk_has_model_token,
     CallTraceTracker,
 )
+from signature_store import text_signature_store
 from synthetic_wrapper import (
     _BUILTIN_SEARCH_NAMES,
     extract_synthetic_content,
@@ -106,6 +109,20 @@ def _sdk_supports_response_json_schema() -> bool:
 
 
 _USE_RESPONSE_JSON_SCHEMA = _sdk_supports_response_json_schema()
+
+
+def _sdk_supports_auto_continuation() -> bool:
+    try:
+        fields = getattr(types.GenerateContentConfig, "model_fields", None) or {}
+        if "automatic_continuation" in fields:
+            return True
+        ann = getattr(types.GenerateContentConfig, "__annotations__", None) or {}
+        return "automatic_continuation" in ann
+    except Exception:
+        return False
+
+
+_SDK_SUPPORTS_AUTO_CONTINUATION = _sdk_supports_auto_continuation()
 
 
 def _safety_score_enabled() -> bool:
@@ -302,7 +319,12 @@ def create_generation_config(request: OpenAIRequest) -> Dict[str, Any]:
     if config.get("max_output_tokens") is not None and not is_image_model:
         _fake_on = bool(app_state.get_setting("fake_streaming", app_config.FAKE_STREAMING_ENABLED))
         _is_real_stream = bool(getattr(request, "stream", False) and not _fake_on)
-        _clamped_max = mc.clamp_max_output_tokens(request.model or "", config["max_output_tokens"], is_real_stream=_is_real_stream)
+        _clamped_max = mc.clamp_max_output_tokens(
+            request.model or "",
+            config["max_output_tokens"],
+            is_real_stream=_is_real_stream,
+            sdk_auto_continuation=_SDK_SUPPORTS_AUTO_CONTINUATION,
+        )
         if _clamped_max is not None:
             config["max_output_tokens"] = _clamped_max
         else:
@@ -772,7 +794,14 @@ class ToolCallIndexer:
             from signature_store import signature_store, SignatureRecord, SignatureState
             rec = signature_store.get_record(first_id)
             if rec is None or rec.state is not SignatureState.SIGNED:
-                signature_store.put_record(first_id, SignatureRecord(SignatureState.SIGNED, sig))
+                signature_store.put_record(
+                    first_id,
+                    SignatureRecord(
+                        SignatureState.SIGNED,
+                        sig,
+                        upstream_id=bool(rec and rec.upstream_id),
+                    ),
+                )
 
     def bind_trailing_image_signature(self, candidate_index: int, sig: Optional[bytes]) -> None:
         if not sig:
@@ -931,7 +960,10 @@ def convert_chunk_to_openai(chunk: Any, model_name: str, response_id: str, candi
             else:
                 raw_gemini_finish_reason_str = str(raw_gemini_finish_reason).upper()
 
-            if raw_gemini_finish_reason_str == "STOP":
+            if raw_gemini_finish_reason_str == "CONTINUATION":
+                # 分段续写（Long Decode）中间段标记，不可提前结束下游流或冲刷工具聚合器
+                openai_finish_reason = None
+            elif raw_gemini_finish_reason_str == "STOP":
                 openai_finish_reason = "stop"
             elif raw_gemini_finish_reason_str in (
                 "MAX_TOKENS",
@@ -947,6 +979,7 @@ def convert_chunk_to_openai(chunk: Any, model_name: str, response_id: str, candi
                 "BLOCKLIST",
                 "SPII",
                 "IMAGE_SAFETY",
+                "MODEL_ARMOR",
             ):
                 openai_finish_reason = "content_filter"
             elif raw_gemini_finish_reason_str in ["TOOL_CODE", "FUNCTION_CALL"]:
@@ -1195,7 +1228,7 @@ async def _chunk_openai_response_dict_for_sse(
     yield "data: [DONE]\n\n"
 
 
-def _prepend_prefill(openai_dict: Dict[str, Any], prefill_text: str) -> Dict[str, Any]:
+def _prepend_prefill(openai_dict: Dict[str, Any], prefill_text: str, *, cache_model: str = "", allow_text_sig_cache: bool = False) -> Dict[str, Any]:
     if not prefill_text:
         return openai_dict
     try:
@@ -1204,7 +1237,14 @@ def _prepend_prefill(openai_dict: Dict[str, Any], prefill_text: str) -> Dict[str
             if not isinstance(msg, dict) or msg.get("tool_calls"):
                 continue
             existing = msg.get("content") or ""
-            msg["content"] = prefill_text + strip_prefill_overlap(prefill_text, existing)
+            merged_content = prefill_text + strip_prefill_overlap(prefill_text, existing)
+            msg["content"] = merged_content
+            if allow_text_sig_cache and cache_model and "data:image/" not in merged_content:
+                google_ex = ((msg.get("extra_content") or {}).get("google") or {})
+                sig_val = google_ex.get("thought_signature")
+                sig_part = google_ex.get("thought_signature_part") or "text"
+                if sig_val and sig_part in ("text", "signature_only"):
+                    text_signature_store.put(cache_model, merged_content, sig_val, sig_part)
     except Exception:
         pass
     return openai_dict
@@ -1271,8 +1311,11 @@ def _strip_sse_reasoning_chunk(sse_line: str) -> Optional[str]:
 
 def _sse_chunk_output_kinds(sse_line: str) -> tuple[bool, bool]:
     """只根据 delta 判断是否有正文、工具调用或思考。"""
+    data = sse_line.strip()
+    if not data.startswith("data:"):
+        return False, False
     try:
-        choices = json.loads(sse_line[len("data:"):].strip()).get("choices") or []
+        choices = json.loads(data[len("data:"):].strip()).get("choices") or []
     except (ValueError, AttributeError):
         return False, False
     deltas = [choice.get("delta") or {} for choice in choices]
@@ -1441,7 +1484,9 @@ async def execute_unified_completion(
             for rec in express_records
         ]
 
-        cross_fallback = bool(app_state.get_setting("cross_channel_fallback", app_config.DEFAULT_SETTINGS["cross_channel_fallback"]))
+        cross_fallback = bool(app_state.get_setting(
+            "cross_channel_fallback", app_config.DEFAULT_SETTINGS["cross_channel_fallback"]
+        ))
 
         if primary_channel == "express":
             base_targets.extend(express_targets)
@@ -1558,20 +1603,259 @@ async def execute_unified_completion(
         except Exception:
             return False
 
+    class _ConsoleAbortError(BaseException):
+        pass
+
+    class _ManualRetryError(BaseException):
+        pass
+
+    abort_evt = asyncio.Event()
+    retry_evt = asyncio.Event()
+
+    if tracker.is_live_aborted():
+        abort_evt.set()
+    else:
+        try:
+            _cur_loop = asyncio.get_running_loop()
+            tracker.register_abort_signal(abort_evt.set, _cur_loop)
+            if not disable_retries:
+                tracker.register_retry_callback(retry_evt.set, _cur_loop)
+        except RuntimeError:
+            pass
+
+    def _consume_manual_retry() -> bool:
+        retry_evt.clear()
+        return tracker.take_live_retry()
+
+    def _console_abort_frame() -> str:
+        error = create_openai_error_response(499, "请求已由控制台停止。", "cancelled")
+        return f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
+
+    async def _await_or_abort(coro, allow_retry: bool = True):
+        if abort_evt.is_set() or tracker.is_live_aborted():
+            abort_evt.set()
+            try:
+                coro.close()
+            except Exception:
+                pass
+            raise _ConsoleAbortError()
+        if allow_retry and _consume_manual_retry():
+            try:
+                coro.close()
+            except Exception:
+                pass
+            raise _ManualRetryError()
+        t_op = asyncio.ensure_future(coro)
+        t_ab = asyncio.create_task(abort_evt.wait())
+        t_rt = asyncio.create_task(retry_evt.wait()) if allow_retry else None
+        waiters = {t_op, t_ab} | ({t_rt} if t_rt is not None else set())
+        try:
+            while True:
+                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                aborted = abort_evt.is_set() or tracker.is_live_aborted()
+                retrying = not aborted and allow_retry and _consume_manual_retry()
+                if aborted or retrying:
+                    if not t_op.done():
+                        t_op.cancel()
+                    try:
+                        # 若上游在信号到达的同时刚建好流，丢弃前也要关闭迭代器。
+                        discarded = await asyncio.wait_for(t_op, timeout=1.0)
+                        discarded_body = getattr(discarded, "body_iterator", discarded)
+                        close = getattr(discarded_body, "aclose", None)
+                        if close is not None:
+                            await asyncio.wait_for(close(), timeout=1.0)
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    if aborted:
+                        raise _ConsoleAbortError()
+                    raise _ManualRetryError()
+                if t_op.done():
+                    return t_op.result()
+                if t_rt is not None and t_rt.done():
+                    # 重发可能已在上一个等待点消费，忽略迟到的唤醒通知。
+                    waiters.remove(t_rt)
+                    t_rt = asyncio.create_task(retry_evt.wait())
+                    waiters.add(t_rt)
+        finally:
+            for aux in (t_ab, t_rt):
+                if aux is not None and not aux.done():
+                    aux.cancel()
+            if not t_op.done():
+                t_op.cancel()
+                try:
+                    await asyncio.wait_for(t_op, timeout=0.5)
+                except (asyncio.CancelledError, asyncio.TimeoutError, StopAsyncIteration, Exception):
+                    pass
+
+    async def _wait_task_step(task: asyncio.Task, step_sec: float = 0.5, allow_retry: bool = True) -> str:
+        """等待 task 完成、超时或收到中止/手动重发信号；返回 'abort' | 'retry' | 'none'。"""
+        if abort_evt.is_set() or tracker.is_live_aborted():
+            return "abort"
+        if allow_retry and _consume_manual_retry():
+            return "retry"
+        t_ab = asyncio.create_task(abort_evt.wait())
+        t_rt = asyncio.create_task(retry_evt.wait()) if allow_retry else None
+        waiters = {task, t_ab} | ({t_rt} if t_rt is not None else set())
+        try:
+            done, _ = await asyncio.wait(waiters, timeout=step_sec, return_when=asyncio.FIRST_COMPLETED)
+            if (t_ab in done) or abort_evt.is_set() or tracker.is_live_aborted():
+                return "abort"
+            if allow_retry and _consume_manual_retry():
+                return "retry"
+            return "none"
+        finally:
+            for aux in (t_ab, t_rt):
+                if aux is not None and not aux.done():
+                    aux.cancel()
+                    try:
+                        await aux
+                    except (asyncio.CancelledError, Exception):
+                        pass
+
+    async def _sleep_or_abort(seconds: float, allow_retry: bool = True) -> str:
+        """等待退避时间；返回 'abort' | 'retry' | 'none'。"""
+        if abort_evt.is_set() or tracker.is_live_aborted():
+            return "abort"
+        if allow_retry and _consume_manual_retry():
+            return "retry"
+        if seconds <= 0:
+            return "none"
+        t_ab = asyncio.create_task(abort_evt.wait())
+        t_rt = asyncio.create_task(retry_evt.wait()) if allow_retry else None
+        waiters = {t_ab} | ({t_rt} if t_rt is not None else set())
+        try:
+            done, _ = await asyncio.wait(waiters, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
+            if (t_ab in done) or abort_evt.is_set() or tracker.is_live_aborted():
+                return "abort"
+            if allow_retry and _consume_manual_retry():
+                return "retry"
+            return "none"
+        finally:
+            for aux in (t_ab, t_rt):
+                if aux is not None and not aux.done():
+                    aux.cancel()
+                    try:
+                        await aux
+                    except (asyncio.CancelledError, Exception):
+                        pass
+
+    class _AbortAwareRequest:
+        def __init__(self, inner: Any):
+            self._inner = inner
+
+        async def is_disconnected(self) -> bool:
+            if abort_evt.is_set() or tracker.is_live_aborted():
+                return True
+            if self._inner is None:
+                return False
+            try:
+                return await self._inner.is_disconnected()
+            except Exception:
+                return False
+
+        def __getattr__(self, item: str) -> Any:
+            if self._inner is None:
+                raise AttributeError(item)
+            return getattr(self._inner, item)
+
+    cookie_req = _AbortAwareRequest(fastapi_request)
+
     max_retries, backoff_sec = get_retry_settings()
     if disable_retries:
         max_retries = 0
     is_image_request = mc.get_profile(request_obj.model)["is_image"]
 
-    def _note_target_meta(t: dict, **extra: Any) -> None:
+    primary_location = str(app_state.get_setting("express_location", "global") or "").strip()
+    loc_fallback_enabled = bool(app_state.get_setting("express_location_fallback_enabled", False))
+    raw_loc_fallbacks = app_state.get_setting("express_location_fallbacks", []) or []
+    location_sequence: List[str] = [primary_location]
+    if loc_fallback_enabled and isinstance(raw_loc_fallbacks, list):
+        for _floc in raw_loc_fallbacks:
+            _fs = str(_floc or "").strip()
+            if _fs and _fs not in location_sequence:
+                location_sequence.append(_fs)
+    location_rotation_active = bool(loc_fallback_enabled and len(location_sequence) > 1 and not disable_retries)
+    loc_cycle_idx = 0
+    dead_locations: set[str] = set()
+    cycle_saw_express_retryable = False
+
+    def _loc_label(loc: str) -> str:
+        return loc if loc else "默认"
+
+    def _current_express_location() -> str:
+        if not location_rotation_active:
+            return primary_location
+        n_locs = len(location_sequence)
+        for off in range(n_locs):
+            cand_loc = location_sequence[(loc_cycle_idx + off) % n_locs]
+            if cand_loc not in dead_locations:
+                return cand_loc
+        return primary_location
+
+    def _next_live_location_after(cur_idx: int) -> Optional[int]:
+        n_locs = len(location_sequence)
+        for off in range(1, n_locs + 1):
+            idx_c = (cur_idx + off) % n_locs
+            if location_sequence[idx_c] not in dead_locations:
+                return idx_c
+        return None
+
+    def _advance_location_cycle() -> Optional[tuple[str, str]]:
+        nonlocal loc_cycle_idx, cycle_saw_express_retryable
+        if not location_rotation_active or not cycle_saw_express_retryable:
+            cycle_saw_express_retryable = False
+            return None
+        cycle_saw_express_retryable = False
+        prev_loc = _current_express_location()
+        nxt_idx = _next_live_location_after(loc_cycle_idx)
+        if nxt_idx is None:
+            return None
+        loc_cycle_idx = nxt_idx
+        new_loc = location_sequence[loc_cycle_idx]
+        if new_loc != prev_loc:
+            return prev_loc, new_loc
+        return None
+
+    def _try_rotate_dead_pin_location(
+        failed_loc: str,
+        e_pin: Exception,
+        ctx_obj: dict,
+        key_rec: dict,
+        target_label: str,
+    ) -> Optional[dict]:
+        """当开启整轮自动换区且当前区域对目标模型返回 404 时，本请求内拉黑该区域并切至下一个存活区域。"""
+        nonlocal loc_cycle_idx
+        if not location_rotation_active or not is_location_pin_failure(e_pin):
+            return None
+        err_low = str(e_pin).lower()
+        if "404" not in err_low and "not found" not in err_low:
+            return None
+        dead_locations.add(failed_loc)
+        nxt_idx = _next_live_location_after(loc_cycle_idx)
+        if nxt_idx is None:
+            return None
+        loc_cycle_idx = nxt_idx
+        new_loc = location_sequence[loc_cycle_idx]
+        if new_loc == failed_loc:
+            return None
+        _, pin_msg = extract_upstream_error(e_pin)
+        print(
+            f"↩️ [自动换区] [{target_label}] 区域 {_loc_label(failed_loc)} 不可用（{pin_msg[:300]}），"
+            f"本次请求已跳过该区域，立即切至 {_loc_label(new_loc)} 重试。"
+        )
+        return express_upstream.build_key_call_spec(
+            ctx_obj, key_rec, location_override=new_loc
+        )
+
+    def _note_target_meta(t: dict, *, location_override: Optional[str] = None, **extra: Any) -> None:
         if result_meta is None:
             return
         krec = t.get("key_record") or {}
-        loc_v = (
-            (str(app_state.get_setting("express_location", "global") or "global").strip() or "默认")
-            if t.get("channel") == "express"
-            else "Studio"
-        )
+        if t.get("channel") == "express":
+            raw_loc = _current_express_location() if location_override is None else location_override
+            loc_v = _loc_label(str(raw_loc or "").strip())
+        else:
+            loc_v = "Studio"
         _touch_meta(
             channel=t.get("channel", ""),
             cred_short=_short_cred_name(t),
@@ -1588,16 +1872,20 @@ async def execute_unified_completion(
         target_cur: dict,
         target_nxt: dict,
         upstream_retry_after: Optional[float] = None,
+        *,
+        is_retryable_err: bool = True,
     ) -> float:
-        """两档退避等待策略（适配快速模式公共池高频 429）：
-        - 情况 A：切换到本轮周期内尚未试过的另一把可用凭证时，仅等 0.3~0.6s 立即换号敲门；
+        """两档退避等待策略（适配快速模式公共池高频 429，支持外层整圈自动换区）：
+        - 情况 A：切换到本轮周期内尚未试过的另一把可用凭证时，仅等 0.3~0.6s 立即换号敲门（保持本轮区域不变）；
         - 情况 B：单凭证原地重试，或所有可用凭证已试满一整轮准备进入下一轮敲门时，
-          清空本轮已试集合，并按控制台 retry_backoff_seconds（施加 0.8~1.2 随机抖动）退避等待
-          （若上游明确给出了更短的 Retry-After 秒数则优先参考）。
+          清空本轮已试集合、按控制台 retry_backoff_seconds（施加 0.8~1.2 随机抖动）退避等待；
+          若开启了「429 整轮自动换区」且本轮存在 Express 可重试失败，同步把下一轮整体切换至下一个备用区域。
         """
-        nonlocal tried_target_ids_in_cycle
+        nonlocal tried_target_ids_in_cycle, cycle_saw_express_retryable
         if target_cur:
             tried_target_ids_in_cycle.add(target_cur["id"])
+            if target_cur.get("channel") == "express" and is_retryable_err:
+                cycle_saw_express_retryable = True
 
         switching_to_fresh_target = bool(
             target_nxt
@@ -1608,8 +1896,16 @@ async def execute_unified_completion(
         if switching_to_fresh_target:
             return round(random.uniform(0.30, 0.60), 2)
 
-        # 所有存活凭证均已轮试完一圈（或仅配置了单个凭证）：重置本轮集合，执行完整周期退避
+        # 所有存活凭证均已轮试完一圈（或仅配置了单个凭证）：重置本轮集合，若已开启换区则整圈切换下一备用区域
         tried_target_ids_in_cycle.clear()
+        rotated = _advance_location_cycle()
+        if rotated is not None:
+            prev_loc, next_loc = rotated
+            seq_desc = " → ".join(_loc_label(x) for x in location_sequence if x not in dead_locations)
+            print(
+                f"🌍 [自动换区重试] 本轮区域 {_loc_label(prev_loc)} 全部可用凭证均遇限流/繁忙，"
+                f"下一轮将整体切换至备用区域 {_loc_label(next_loc)}（当前序列：{seq_desc}）。"
+            )
         effective_base = float(base_sec)
         if upstream_retry_after is not None and 0.5 <= upstream_retry_after < effective_base:
             effective_base = upstream_retry_after
@@ -1651,10 +1947,17 @@ async def execute_unified_completion(
                 if not (fake_stream_on or is_image_request):
                     yield ": keep-alive\n\n"
 
-                for attempt in range(max_retries + 1):
+                attempt = 0
+                manual_retries = 0
+                while attempt <= max_retries:
+                    _consume_manual_retry()
                     if await _client_gone():
-                        print(f"ℹ️ [客户端断开] 流式请求前检测到客户端已断开，停止调用模型 {request_obj.model}。")
-                        tracker.finalize_cancelled(partial_output=any_output_yielded)
+                        is_console_ab = abort_evt.is_set() or tracker.is_live_aborted()
+                        print(f"ℹ️ [{'实况中止' if is_console_ab else '客户端断开'}] 流式请求前检测到中止信号，停止调用模型 {request_obj.model}。")
+                        tracker.finalize_cancelled(partial_output=any_output_yielded, by_console=is_console_ab)
+                        if is_console_ab:
+                            yield _console_abort_frame()
+                            yield "data: [DONE]\n\n"
                         return
 
                     target = _pick_next_target()
@@ -1675,7 +1978,10 @@ async def execute_unified_completion(
                     # ---------- 1A. 当前轮次使用 Express Key ----------
                     if target["channel"] == "express":
                         ctx, actual_prompt, _ = await _get_express_ctx(no_sandbox=sandbox_downgraded)
-                        spec = express_upstream.build_key_call_spec(ctx, target["key_record"])
+                        active_express_loc = _current_express_location()
+                        spec = express_upstream.build_key_call_spec(
+                            ctx, target["key_record"], location_override=active_express_loc
+                        )
                         current_client = spec["client"]
                         model_to_call = spec["model_to_call"]
                         fallback_model = spec["fallback_model"]
@@ -1706,7 +2012,9 @@ async def execute_unified_completion(
                                 raw_gemini_response = None
                                 unary_cfg = strip_stream_fc_args_from_config(gen_config_dict)
                                 fake_call_t0 = time.monotonic()
-                                for _pin_try in range(2):
+                                bare_fallback_done = False
+                                max_pin_tries = min(len(location_sequence) + 1, 8) if location_rotation_active else 2
+                                for _pin_try in range(max_pin_tries):
                                     fake_call_t0 = time.monotonic()
                                     api_call_task = asyncio.create_task(
                                         current_client.aio.models.generate_content(
@@ -1717,12 +2025,22 @@ async def execute_unified_completion(
                                     )
                                     elapsed_hb = 0.0
                                     while not api_call_task.done():
-                                        await asyncio.sleep(0.5)
-                                        elapsed_hb += 0.5
-                                        if await _client_gone():
-                                            print("ℹ️ [客户端断开] 假流式等待期间客户端已断开，正在取消上游任务。")
+                                        step_sig = await _wait_task_step(api_call_task, 0.5, allow_retry=True)
+                                        if step_sig == "retry":
                                             await _cancel_task()
-                                            tracker.finalize_cancelled(partial_output=False, by_console=tracker.is_live_aborted())
+                                            raise _ManualRetryError()
+                                        aborted_now = (step_sig == "abort")
+                                        if api_call_task.done() and not aborted_now:
+                                            break
+                                        elapsed_hb += 0.5
+                                        if aborted_now or await _client_gone():
+                                            is_console_ab = aborted_now or tracker.is_live_aborted()
+                                            print(f"🛑 [{'实况中止' if is_console_ab else '客户端断开'}] 假流式等待期间收到中止信号，正在取消上游任务。")
+                                            await _cancel_task()
+                                            tracker.finalize_cancelled(partial_output=False, by_console=is_console_ab)
+                                            if is_console_ab:
+                                                yield _console_abort_frame()
+                                                yield "data: [DONE]\n\n"
                                             return
                                         if not api_call_task.done() and elapsed_hb >= outer_keep_alive_interval:
                                             elapsed_hb = 0.0
@@ -1733,12 +2051,24 @@ async def execute_unified_completion(
                                             sampler.add(extract_gemini_chunk_debug_dict(raw_gemini_response))
                                         break
                                     except Exception as e_pin:
+                                        rot_spec = _try_rotate_dead_pin_location(
+                                            active_express_loc, e_pin, ctx, target["key_record"], target["label"]
+                                        )
+                                        if rot_spec is not None:
+                                            current_client = rot_spec["client"]
+                                            model_to_call = rot_spec["model_to_call"]
+                                            active_express_loc = rot_spec["effective_location"]
+                                            fallback_model = rot_spec["fallback_model"]
+                                            fallback_client_factory = rot_spec["fallback_client_factory"]
+                                            _note_target_meta(target, location_override=active_express_loc)
+                                            continue
                                         if (
-                                            _pin_try == 0
+                                            not bare_fallback_done
                                             and fallback_model
                                             and model_to_call != fallback_model
                                             and is_location_pin_failure(e_pin)
                                         ):
+                                            bare_fallback_done = True
                                             _, pin_msg = extract_upstream_error(e_pin)
                                             print(f"↩️ [上游端点回退] [{target['label']}] 钉定路径 {model_to_call} 失败（{pin_msg[:600]}），"
                                                   f"立即退回默认路由 {fallback_model} 重试一次。")
@@ -1783,21 +2113,26 @@ async def execute_unified_completion(
                                 _raw_gen_chars = len(_msg0.get("content") or "")
                                 usage_info = _record_usage(raw_gemini_response, visible_chars=_raw_gen_chars)
                                 if usage_info["prompt_tokens"] or usage_info["completion_tokens"]:
-                                    _u_fake: Dict[str, Any] = {
-                                        "prompt_tokens": usage_info["prompt_tokens"],
-                                        "completion_tokens": usage_info["completion_tokens"],
-                                        "total_tokens": usage_info["total_tokens"],
-                                    }
-                                    if usage_info.get("cached_tokens", 0) > 0:
-                                        _u_fake["prompt_tokens_details"] = {"cached_tokens": usage_info["cached_tokens"]}
-                                    if usage_info["thoughts_tokens"] > 0:
-                                        _u_fake["completion_tokens_details"] = {"reasoning_tokens": usage_info["thoughts_tokens"]}
-                                    openai_response_dict["usage"] = _u_fake
-                                _prepend_prefill(openai_response_dict, prefill_text)
+                                    openai_response_dict["usage"] = _build_openai_usage_dict(
+                                        usage_info["prompt_tokens"],
+                                        usage_info["completion_tokens"],
+                                        usage_info["total_tokens"],
+                                        cached_tk=usage_info.get("cached_tokens", 0),
+                                        thoughts_tk=usage_info["thoughts_tokens"],
+                                        initial_prompt_tk=usage_info.get("initial_prompt_tokens", 0),
+                                    )
+                                _prepend_prefill(
+                                    openai_response_dict,
+                                    prefill_text,
+                                    cache_model=exp_req_obj.model,
+                                    allow_text_sig_cache=(not synth_tool_name),
+                                )
 
                                 _fin0 = _ch0.get("finish_reason") or "stop"
                                 _has_tc0 = bool(_msg0.get("tool_calls"))
                                 _out_c0 = len(_msg0.get("content") or "")
+                                if _out_c0 or _has_tc0:
+                                    tracker.note_live_phase("streaming", add_chars=max(1, _out_c0))
 
                                 async for chunk_sse in _chunk_openai_response_dict_for_sse(
                                     openai_response_dict=openai_response_dict,
@@ -1831,6 +2166,14 @@ async def execute_unified_completion(
                                 print(f"✅ [Express] {request_obj.model} | 假流式传输完成")
                                 return
 
+                            except _ManualRetryError:
+                                await _cancel_task()
+                                manual_retries += 1
+                                stats.add_retry()
+                                tracker.note_manual_retry(target)
+                                print(f"🔄 [手动重发] 假流式已取消当前卡顿任务，保持前端不断连并立即换钥重发（第 {manual_retries} 次）。")
+                                yield _make_keepalive_chunk()
+                                continue
                             except asyncio.CancelledError:
                                 await _cancel_task()
                                 tracker.finalize_cancelled(partial_output=any_output_yielded)
@@ -1849,25 +2192,32 @@ async def execute_unified_completion(
                             )
                             stream_start_ts = time.time()
                             trace_buffer = getattr(fastapi_request, "_buf", None)
-                            trace_context = (f"{request_obj.model} | 请求={getattr(trace_buffer, 'id', response_id_for_stream)}"
-                                             f" | 轮次={getattr(trace_buffer, 'attempt_id', '无续传轮次')}")
+                            trace_context = (
+                                f"{request_obj.model} | 请求={getattr(trace_buffer, 'id', response_id_for_stream)}"
+                                f" | 轮次={getattr(trace_buffer, 'attempt_id', '无续传轮次')}"
+                            )
                             tool_indexer: Optional[ToolCallIndexer] = None
                             deduper: Optional[PrefillDeduper] = None
                             prefill_emitted: bool = not bool(prefill_text)
                             emitted_finish_reason: bool = False
                             try:
                                 active_stream_cfg = gen_config_dict
-                                for _pin_try in range(4):
+                                bare_stream_fallback_done = False
+                                max_stream_pin_tries = min(len(location_sequence) + 3, 10) if location_rotation_active else 4
+                                for _pin_try in range(max_stream_pin_tries):
                                     sampler = _RawSampler()
                                     stream_attempt_t0 = time.monotonic()
                                     sdk_first_chunk = first_content = stream_eof_mono = None
                                     sdk_chunks = 0
                                     outcome = "中断或失败"
-                                    call_context = f"{trace_context} | 尝试={attempt + 1}.{_pin_try + 1}"
+                                    call_context = (
+                                        f"{trace_context} | 尝试={attempt + 1}.{_pin_try + 1}"
+                                        f" | 手动重发={manual_retries}"
+                                    )
 
                                     def note_first_content() -> None:
                                         nonlocal first_content
-                                        if first_content is None:
+                                        if first_content is None and sdk_first_chunk is not None:
                                             first_content = time.monotonic()
                                             print(f"⚡ [首次有效内容] {call_context} | 已用={first_content - stream_attempt_t0:.3f}秒"
                                                   f" | 首块后等待={first_content - sdk_first_chunk:.3f}秒"
@@ -1880,10 +2230,12 @@ async def execute_unified_completion(
                                         print(f"🚀 [SDK 调用开始] {call_context} | 准备调用流式接口")
                                         first_tok_mono: Optional[float] = None
                                         saw_thought_stream = False
-                                        stream_gen_obj = await current_client.aio.models.generate_content_stream(
-                                            model=model_to_call,
-                                            contents=actual_prompt,
-                                            config=active_stream_cfg,
+                                        stream_gen_obj = await _await_or_abort(
+                                            current_client.aio.models.generate_content_stream(
+                                                model=model_to_call,
+                                                contents=actual_prompt,
+                                                config=active_stream_cfg,
+                                            )
                                         )
                                         print(f"ℹ️ [SDK 迭代器就绪] {call_context} | 已用={time.monotonic() - stream_attempt_t0:.3f}秒")
                                         tool_indexer = ToolCallIndexer(
@@ -1899,16 +2251,24 @@ async def execute_unified_completion(
                                         last_finish_reason_str = "stop"
                                         last_stream_chunk_obj = None
                                         raw_p_max, raw_th_max, raw_out_max, raw_tool_p_max, raw_tot_max, raw_cached_max = 0, 0, 0, 0, 0, 0
+                                        raw_initial_p = 0
+                                        raw_first_hop_cached = 0
 
-                                        async for chunk_item_call in stream_gen_obj:
+                                        stream_iter = stream_gen_obj.__aiter__()
+                                        while True:
+                                            try:
+                                                chunk_item_call = await _await_or_abort(
+                                                    stream_iter.__anext__(),
+                                                    allow_retry=(not has_yielded_visible_body),
+                                                )
+                                            except StopAsyncIteration:
+                                                break
                                             sdk_chunks += 1
                                             if sdk_first_chunk is None:
                                                 sdk_first_chunk = time.monotonic()
                                                 print(f"📥 [SDK 首块到达] {call_context} | 首块等待={sdk_first_chunk - stream_attempt_t0:.3f}秒")
-                                            if tracker.is_live_aborted():
-                                                print(f"🛑 [实况中止] 正在断开模型 {model_to_call} 的真流式连接。")
-                                                tracker.finalize_cancelled(partial_output=any_output_yielded, by_console=True)
-                                                return
+                                            if abort_evt.is_set() or tracker.is_live_aborted():
+                                                raise _ConsoleAbortError()
                                             received_any_stream_chunk = True
                                             last_stream_chunk_obj = chunk_item_call
                                             for _cand_fr_chk in (getattr(chunk_item_call, "candidates", None) or []):
@@ -1916,8 +2276,9 @@ async def execute_unified_completion(
                                                 if _fr_val is not None:
                                                     _fr_nm = str(getattr(_fr_val, "name", _fr_val) or "").strip().upper()
                                                     if _fr_nm and not _fr_nm.endswith("UNSPECIFIED"):
-                                                        saw_upstream_finish_reason = True
                                                         raw_upstream_finish_reason = _fr_nm
+                                                        if _fr_nm != "CONTINUATION":
+                                                            saw_upstream_finish_reason = True
                                                         break
                                             _has_m_tok, _has_m_th = _chunk_has_model_token(
                                                 chunk_item_call, include_thoughts=tracker.include_thoughts
@@ -1930,6 +2291,9 @@ async def execute_unified_completion(
                                                 sampler.add(extract_gemini_chunk_debug_dict(chunk_item_call))
                                             if getattr(chunk_item_call, "usage_metadata", None):
                                                 _up, _uth, _uout, _utp, _utot = _extract_raw_usage_fields(chunk_item_call)
+                                                _uinit = _extract_initial_prompt_tokens(chunk_item_call)
+                                                if _uinit > 0 and (raw_initial_p == 0 or _uinit < raw_initial_p):
+                                                    raw_initial_p = _uinit
                                                 if _up > raw_p_max:
                                                     raw_p_max = _up
                                                 if _uth > raw_th_max:
@@ -1943,6 +2307,8 @@ async def execute_unified_completion(
                                                 _ucached = _extract_cached_tokens(chunk_item_call)
                                                 if _ucached > raw_cached_max:
                                                     raw_cached_max = _ucached
+                                                if _up > 0 and (raw_initial_p == 0 or _up == raw_initial_p) and _ucached > raw_first_hop_cached:
+                                                    raw_first_hop_cached = _ucached
 
                                             pf = getattr(chunk_item_call, "prompt_feedback", None)
                                             if pf and getattr(pf, "block_reason", None) and not has_yielded_visible_body:
@@ -2004,6 +2370,8 @@ async def execute_unified_completion(
                                                 if has_vis_in_chunk:
                                                     has_yielded_visible_body = True
                                                     tracker.note_live_phase("streaming", add_chars=max(1, len(sse_chunk) // 4))
+                                                if is_real_chunk:
+                                                    note_first_content()
 
                                                 if not prefill_emitted and '"content":' in sse_chunk and '"content": ""' not in sse_chunk and '"content": null' not in sse_chunk:
                                                     prefill_emitted = True
@@ -2021,8 +2389,6 @@ async def execute_unified_completion(
                                                         last_finish_reason_str = "length"
                                                     elif '"finish_reason": "tool_calls"' in sse_chunk:
                                                         last_finish_reason_str = "tool_calls"
-                                                if is_real_chunk:
-                                                    note_first_content()
                                                 yield sse_chunk
                                             if tool_indexer.has_synthetic_halted(0):
                                                 _h_reason = tool_indexer.synthetic_halt_reason(0) or "闭合溢出"
@@ -2067,10 +2433,11 @@ async def execute_unified_completion(
                                             if rem_synth or _tail_sig:
                                                 if rem_synth:
                                                     has_yielded_visible_body = True
+                                                    tracker.note_live_phase("streaming", add_chars=len(rem_synth))
+                                                    note_first_content()
                                                     if not has_yielded_output:
                                                         has_yielded_output = True
                                                         any_output_yielded = True
-                                                        print(f"⚡ [Express] {request_obj.model} | 连接建立，正在实时流式输出...")
                                                 if rem_synth and not prefill_emitted:
                                                     prefill_emitted = True
                                                     _pf = {
@@ -2092,17 +2459,17 @@ async def execute_unified_completion(
                                                         "model": exp_req_obj.model,
                                                         "choices": [{"index": 0, "delta": _rem_delta, "finish_reason": None}],
                                                     }
-                                                    note_first_content()
                                                     yield f"data: {json.dumps(_rem_chunk, ensure_ascii=False)}\n\n"
 
                                         if deduper is not None and not deduper.done:
                                             tail = deduper.flush()
                                             if tail:
                                                 has_yielded_visible_body = True
+                                                tracker.note_live_phase("streaming", add_chars=len(tail))
+                                                note_first_content()
                                                 if not has_yielded_output:
                                                     has_yielded_output = True
                                                     any_output_yielded = True
-                                                    print(f"⚡ [Express] {request_obj.model} | 连接建立，正在实时流式输出...")
                                                 if not prefill_emitted:
                                                     prefill_emitted = True
                                                     _pf = {
@@ -2120,16 +2487,16 @@ async def execute_unified_completion(
                                                     "model": exp_req_obj.model,
                                                     "choices": [{"index": 0, "delta": {"content": tail}, "finish_reason": None}],
                                                 }
-                                                note_first_content()
                                                 yield f"data: {json.dumps(_tail, ensure_ascii=False)}\n\n"
 
                                         if rem_tool_deltas:
                                             has_yielded_visible_body = True
+                                            tracker.note_live_phase("streaming", add_chars=1)
+                                            note_first_content()
                                             first_flush_tc = not has_yielded_output
                                             if not has_yielded_output:
                                                 has_yielded_output = True
                                                 any_output_yielded = True
-                                                print(f"⚡ [Express] {request_obj.model} | 连接建立，正在实时流式输出...")
                                             delta_tc: Dict[str, Any] = {"tool_calls": rem_tool_deltas, "content": None}
                                             if first_flush_tc:
                                                 delta_tc["role"] = "assistant"
@@ -2144,7 +2511,6 @@ async def execute_unified_completion(
                                                 "model": exp_req_obj.model,
                                                 "choices": [{"index": 0, "delta": delta_tc, "finish_reason": None}],
                                             }
-                                            note_first_content()
                                             yield f"data: {json.dumps(_eof_tc_chunk, ensure_ascii=False)}\n\n"
 
                                         # 真流式全量空正文拦截：严格检查 has_yielded_visible_body（即使前面已吐出过 reasoning_content 思考块，只要可见正文/工具为 0 字，绝不当成成功结束！）
@@ -2167,7 +2533,12 @@ async def execute_unified_completion(
                                             raise err_empty_stream
 
                                         if has_yielded_output and not emitted_finish_reason:
-                                            _fin_reason = "tool_calls" if tool_indexer.has_tool_calls(0) else "stop"
+                                            if tool_indexer.has_tool_calls(0):
+                                                _fin_reason = "tool_calls"
+                                            elif raw_upstream_finish_reason == "CONTINUATION":
+                                                _fin_reason = "length"
+                                            else:
+                                                _fin_reason = "stop"
                                             if not saw_upstream_finish_reason and had_unclosed_synth_at_eof and not tool_indexer.has_synthetic_halted(0):
                                                 silent_eof_warning = True
                                             last_finish_reason_str = _fin_reason
@@ -2199,10 +2570,27 @@ async def execute_unified_completion(
                                                 yield f"data: {json.dumps(_sig_chunk, ensure_ascii=False)}\n\n"
 
                                         _ord_items, _ = tool_indexer.topology(0)
-                                        _gen_only_chars = sum(
-                                            len(it.get("text") or "") for it in _ord_items if it.get("kind") == "text"
+                                        _gen_only_text = "".join(
+                                            (it.get("text") or "") for it in _ord_items if it.get("kind") == "text"
                                         )
+                                        _gen_only_chars = len(_gen_only_text)
                                         _stream_chars = (len(prefill_text) if prefill_text else 0) + _gen_only_chars
+
+                                        if (
+                                            not tool_indexer.has_synthetic_hit(0)
+                                            and not tool_indexer.has_tool_calls(0)
+                                            and not tool_indexer._pending_images.get(0)
+                                            and "data:image/" not in _gen_only_text
+                                        ):
+                                            _g_cache = tool_indexer.build_google_extra(0)
+                                            _c_sig = _g_cache.get("thought_signature")
+                                            _c_part = _g_cache.get("thought_signature_part") or "text"
+                                            if _c_sig and _c_part in ("text", "signature_only"):
+                                                text_signature_store.put(exp_req_obj.model, _gen_only_text, _c_sig, _c_part)
+                                                if prefill_text:
+                                                    _delivered_txt = prefill_text + strip_prefill_overlap(prefill_text, _gen_only_text)
+                                                    if _delivered_txt != _gen_only_text:
+                                                        text_signature_store.put(exp_req_obj.model, _delivered_txt, _c_sig, _c_part)
 
                                         final_p_tk, final_th_tk, final_out_tk, final_t_tk = _reconcile_usage_counts(
                                             raw_p_max,
@@ -2216,21 +2604,26 @@ async def execute_unified_completion(
                                         final_cached_tk = min(final_p_tk, raw_cached_max) if final_p_tk > 0 else raw_cached_max
                                         if final_p_tk > 0 or final_comp_tk > 0:
                                             stats.add_tokens(final_p_tk, final_comp_tk, cached_tokens=final_cached_tk)
-                                            _c_note = f" (缓存命中: {final_cached_tk})" if final_cached_tk > 0 else ""
+                                            _s_notes = []
+                                            if 0 < raw_initial_p < final_p_tk:
+                                                _s_notes.append(f"真实上下文: {raw_initial_p} · Long Decode 分段计费")
+                                            if final_cached_tk > 0:
+                                                _s_notes.append(f"缓存命中: {final_cached_tk}")
+                                            _c_note = f" ({', '.join(_s_notes)})" if _s_notes else ""
                                             print(f"💰 [算力消耗统计] 输入: {final_p_tk}{_c_note} | 思考: {final_th_tk} | 正文: {final_out_tk} | 总计: {final_t_tk} Tokens")
                                         else:
                                             stats.add_success()
 
                                         if wants_usage(exp_req_obj):
-                                            _u_dict: Dict[str, Any] = {
-                                                "prompt_tokens": final_p_tk,
-                                                "completion_tokens": final_comp_tk,
-                                                "total_tokens": final_t_tk,
-                                            }
-                                            if final_cached_tk > 0:
-                                                _u_dict["prompt_tokens_details"] = {"cached_tokens": final_cached_tk}
-                                            if final_th_tk > 0:
-                                                _u_dict["completion_tokens_details"] = {"reasoning_tokens": final_th_tk}
+                                            _u_dict = _build_openai_usage_dict(
+                                                final_p_tk,
+                                                final_comp_tk,
+                                                final_t_tk,
+                                                cached_tk=final_cached_tk,
+                                                thoughts_tk=final_th_tk,
+                                                initial_prompt_tk=raw_initial_p,
+                                                initial_cached_tk=(raw_first_hop_cached if 0 < raw_initial_p < final_p_tk else None),
+                                            )
                                             yield make_usage_chunk(response_id_for_stream, exp_req_obj.model, _u_dict)
 
                                         outcome = "抗截断主动结束" if tool_indexer.has_synthetic_halted(0) else "读完"
@@ -2302,13 +2695,26 @@ async def execute_unified_completion(
                                             )
                                             active_stream_cfg = _stripped_s_cfg
                                             continue
+                                        if not has_yielded_visible_body:
+                                            rot_s_spec = _try_rotate_dead_pin_location(
+                                                active_express_loc, e_pin_stream, ctx, target["key_record"], target["label"]
+                                            )
+                                            if rot_s_spec is not None:
+                                                current_client = rot_s_spec["client"]
+                                                model_to_call = rot_s_spec["model_to_call"]
+                                                active_express_loc = rot_s_spec["effective_location"]
+                                                fallback_model = rot_s_spec["fallback_model"]
+                                                fallback_client_factory = rot_s_spec["fallback_client_factory"]
+                                                _note_target_meta(target, location_override=active_express_loc)
+                                                continue
                                         if (
-                                            _pin_try == 0
+                                            not bare_stream_fallback_done
                                             and not has_yielded_visible_body
                                             and fallback_model
                                             and model_to_call != fallback_model
                                             and is_location_pin_failure(e_pin_stream)
                                         ):
+                                            bare_stream_fallback_done = True
                                             _, pin_msg = extract_upstream_error(e_pin_stream)
                                             print(f"↩️ [上游端点回退] [{target['label']}] 钉定路径 {model_to_call} 失败（{pin_msg[:600]}），"
                                                   f"立即退回默认路由 {fallback_model} 重试一次。")
@@ -2326,12 +2732,25 @@ async def execute_unified_completion(
                                               f" | 首块后读取={after_first} | SDK总耗时={observed_end - stream_attempt_t0:.3f}秒")
                                         if stream_gen_obj is not None and hasattr(stream_gen_obj, "aclose"):
                                             try:
-                                                await stream_gen_obj.aclose()
+                                                await asyncio.wait_for(stream_gen_obj.aclose(), timeout=1.0)
                                             except Exception:
                                                 pass
+                            except _ManualRetryError:
+                                manual_retries += 1
+                                stats.add_retry()
+                                tracker.note_manual_retry(target)
+                                print(f"🔄 [手动重发] 已关闭 Express 卡顿连接（模型={model_to_call}），保持前端不断连并立即换钥重发（第 {manual_retries} 次）。")
+                                yield _make_keepalive_chunk()
+                                continue
+                            except _ConsoleAbortError:
+                                print(f"🛑 [实况中止] 控制台已立即断开模型 {model_to_call} 的真流式连接。")
+                                tracker.finalize_cancelled(partial_output=any_output_yielded, by_console=True)
+                                yield _console_abort_frame()
+                                yield "data: [DONE]\n\n"
+                                return
                             except asyncio.CancelledError:
                                 print(f"ℹ️ [客户端断开] 真流式响应期间客户端已断开，模型 {model_to_call} 的请求已安全终止。")
-                                tracker.finalize_cancelled(partial_output=any_output_yielded)
+                                tracker.finalize_cancelled(partial_output=any_output_yielded, by_console=tracker.is_live_aborted())
                                 raise
                             except Exception as e_stream_call:
                                 err_code, err_formatted = extract_upstream_error(e_stream_call)
@@ -2381,21 +2800,40 @@ async def execute_unified_completion(
                         print(f"🚀 [上游请求] 正在使用 [{target['label']}] 调用模型 {request_obj.model}。")
                         cookie_iter = None
                         cookie_tel: Dict[str, Any] = {}
+                        suppress_dup_reasoning = emitted_reasoning_any
                         try:
-                            cookie_resp = await cookie_upstream.execute_once(
-                                request_obj, fastapi_request, telemetry=cookie_tel
+                            cookie_resp = await _await_or_abort(
+                                cookie_upstream.execute_once(
+                                    request_obj, cookie_req, telemetry=cookie_tel
+                                )
                             )
                             tracker.sync_from_cookie_telemetry(cookie_tel)
                             cookie_iter = cookie_resp.body_iterator
-                            async for chunk_item in cookie_iter:
-                                if tracker.is_live_aborted():
-                                    print(f"🛑 [实况中止] 正在断开 Cookie 通道模型 {request_obj.model} 的流式连接。")
-                                    tracker.finalize_cancelled(partial_output=any_output_yielded, by_console=True)
-                                    return
+                            cookie_aiter = cookie_iter.__aiter__()
+                            while True:
+                                try:
+                                    chunk_item = await _await_or_abort(
+                                        cookie_aiter.__anext__(),
+                                        allow_retry=(not has_yielded_visible_body),
+                                    )
+                                except StopAsyncIteration:
+                                    break
+                                if abort_evt.is_set() or tracker.is_live_aborted():
+                                    raise _ConsoleAbortError()
                                 chunk_str = chunk_item.decode("utf-8", errors="replace") if isinstance(chunk_item, bytes) else str(chunk_item)
-                                if is_real_output_frame(chunk_str):
+                                if suppress_dup_reasoning:
+                                    chunk_str = _strip_sse_reasoning_chunk(chunk_str)
+                                    if chunk_str is None:
+                                        continue
+                                has_body, has_thought = _sse_chunk_output_kinds(chunk_str)
+                                if has_body or has_thought:
                                     has_yielded_output = True
                                     any_output_yielded = True
+                                if has_thought:
+                                    emitted_reasoning_any = True
+                                    tracker.note_live_phase("thinking", add_thought_chars=max(1, len(chunk_str) // 4))
+                                if has_body:
+                                    has_yielded_visible_body = True
                                     tracker.note_live_phase("streaming", add_chars=max(1, len(chunk_str) // 4))
                                 yield chunk_str
                             tracker.sync_from_cookie_telemetry(cookie_tel)
@@ -2423,9 +2861,23 @@ async def execute_unified_completion(
                                     out_chars=int(cookie_tel.get("out_chars") or 0),
                                 )
                             return
+                        except _ManualRetryError:
+                            manual_retries += 1
+                            stats.add_retry()
+                            tracker.note_manual_retry(target)
+                            print(f"🔄 [手动重发] 已关闭 Cookie 卡顿连接（模型={request_obj.model}），保持前端不断连并立即重发（第 {manual_retries} 次）。")
+                            yield _make_keepalive_chunk()
+                            continue
+                        except _ConsoleAbortError:
+                            print(f"🛑 [实况中止] 控制台已立即断开 Cookie 通道模型 {request_obj.model} 的流式连接。")
+                            tracker.sync_from_cookie_telemetry(cookie_tel)
+                            tracker.finalize_cancelled(partial_output=any_output_yielded, by_console=True)
+                            yield _console_abort_frame()
+                            yield "data: [DONE]\n\n"
+                            return
                         except asyncio.CancelledError:
                             tracker.sync_from_cookie_telemetry(cookie_tel)
-                            tracker.finalize_cancelled(partial_output=any_output_yielded)
+                            tracker.finalize_cancelled(partial_output=any_output_yielded, by_console=tracker.is_live_aborted())
                             raise
                         except Exception as e_cookie:
                             tracker.sync_from_cookie_telemetry(cookie_tel)
@@ -2447,7 +2899,7 @@ async def execute_unified_completion(
                         finally:
                             if cookie_iter is not None and hasattr(cookie_iter, "aclose"):
                                 try:
-                                    await cookie_iter.aclose()
+                                    await asyncio.wait_for(cookie_iter.aclose(), timeout=1.0)
                                 except Exception:
                                     pass
 
@@ -2472,7 +2924,11 @@ async def execute_unified_completion(
                                 return
                             stats.add_retry()
                             wait_target = _compute_smart_retry_wait(
-                                backoff_sec, target, next_target, err_retry_after
+                                backoff_sec,
+                                target,
+                                next_target,
+                                err_retry_after,
+                                is_retryable_err=is_retryable,
                             )
                             tracker.note_attempt_failure(target, err_code, wait_sec=wait_target)
                             print(
@@ -2483,18 +2939,32 @@ async def execute_unified_completion(
                             waited = 0.0
                             hb_acc = 0.0
                             hb_step_target = outer_keep_alive_interval if (fake_stream_on or is_image_request) else 3.0
+                            manual_skip_wait = False
                             while waited < wait_target:
                                 step = min(0.5, wait_target - waited)
-                                await asyncio.sleep(step)
+                                sleep_sig = await _sleep_or_abort(step, allow_retry=True)
+                                if sleep_sig == "retry":
+                                    manual_skip_wait = True
+                                    manual_retries += 1
+                                    print(f"🔄 [手动重发] 已跳过剩余退避等待，立即换钥重新发起模型 {request_obj.model}。")
+                                    yield _make_keepalive_chunk()
+                                    break
+                                aborted_now = (sleep_sig == "abort")
                                 waited += step
                                 hb_acc += step
-                                if await _client_gone():
-                                    print(f"ℹ️ [客户端断开] 退避等待期间客户端已断开，停止重试模型 {request_obj.model}。")
-                                    tracker.finalize_cancelled(partial_output=False)
+                                if aborted_now or await _client_gone():
+                                    is_console_ab = aborted_now or tracker.is_live_aborted()
+                                    print(f"🛑 [{'实况中止' if is_console_ab else '客户端断开'}] 退避等待期间收到中止信号，停止重试模型 {request_obj.model}。")
+                                    tracker.finalize_cancelled(partial_output=False, by_console=is_console_ab)
+                                    if is_console_ab:
+                                        yield _console_abort_frame()
+                                        yield "data: [DONE]\n\n"
                                     return
                                 if hb_acc >= hb_step_target:
                                     hb_acc = 0.0
                                     yield _make_keepalive_chunk()
+                            if not manual_skip_wait:
+                                attempt += 1
                             continue
 
                         tracker.note_attempt_failure(target, err_code)
@@ -2520,7 +2990,10 @@ async def execute_unified_completion(
     ns_thinking_cutoff_rewritten = False
 
     try:
-        for attempt in range(max_retries + 1):
+        attempt = 0
+        manual_retries = 0
+        while attempt <= max_retries:
+            _consume_manual_retry()
             if await _client_gone():
                 print(f"ℹ️ [客户端断开] 非流式请求前检测到客户端已断开，停止调用模型 {request_obj.model}。")
                 tracker.finalize_cancelled(partial_output=False, by_console=tracker.is_live_aborted())
@@ -2544,7 +3017,10 @@ async def execute_unified_completion(
             # ---------- 2A. 当前轮次使用 Express Key ----------
             if target["channel"] == "express":
                 ctx, actual_prompt, _ = await _get_express_ctx(no_sandbox=sandbox_downgraded)
-                spec = express_upstream.build_key_call_spec(ctx, target["key_record"])
+                active_express_loc = _current_express_location()
+                spec = express_upstream.build_key_call_spec(
+                    ctx, target["key_record"], location_override=active_express_loc
+                )
                 current_client = spec["client"]
                 model_to_call = spec["model_to_call"]
                 fallback_model = spec["fallback_model"]
@@ -2561,7 +3037,9 @@ async def execute_unified_completion(
                     sampler = _RawSampler()
                     unary_cfg = strip_stream_fc_args_from_config(gen_config_dict)
                     ns_call_t0 = time.monotonic()
-                    for _pin_try in range(2):
+                    bare_ns_fallback_done = False
+                    max_ns_pin_tries = min(len(location_sequence) + 1, 8) if location_rotation_active else 2
+                    for _pin_try in range(max_ns_pin_tries):
                         ns_call_t0 = time.monotonic()
                         call_task = asyncio.create_task(
                             current_client.aio.models.generate_content(
@@ -2572,18 +3050,29 @@ async def execute_unified_completion(
                         )
                         try:
                             while not call_task.done():
-                                await asyncio.sleep(0.5)
-                                if await _client_gone():
-                                    print(f"ℹ️ [客户端断开] 非流式等待期间客户端已断开，取消调用模型 {model_to_call}。")
+                                step_sig = await _wait_task_step(call_task, 0.5, allow_retry=True)
+                                if step_sig == "retry":
                                     call_task.cancel()
                                     try:
-                                        await call_task
-                                    except (asyncio.CancelledError, Exception):
+                                        await asyncio.wait_for(call_task, timeout=1.0)
+                                    except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                                         pass
-                                    tracker.finalize_cancelled(partial_output=False, by_console=tracker.is_live_aborted())
+                                    raise _ManualRetryError()
+                                aborted_now = (step_sig == "abort")
+                                if call_task.done() and not aborted_now:
+                                    break
+                                if aborted_now or await _client_gone():
+                                    is_console_ab = aborted_now or tracker.is_live_aborted()
+                                    print(f"🛑 [{'实况中止' if is_console_ab else '客户端断开'}] 非流式等待期间收到中止信号，取消调用模型 {model_to_call}。")
+                                    call_task.cancel()
+                                    try:
+                                        await asyncio.wait_for(call_task, timeout=1.0)
+                                    except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                                        pass
+                                    tracker.finalize_cancelled(partial_output=False, by_console=is_console_ab)
                                     return JSONResponse(
                                         status_code=499,
-                                        content=create_openai_error_response(499, "客户端已断开连接，请求已取消。", "client_closed_request"),
+                                        content=create_openai_error_response(499, "控制台手动中止，请求已取消。" if is_console_ab else "客户端已断开连接，请求已取消。", "client_closed_request"),
                                     )
                             response_obj_call = await call_task
                             if sampler.enabled:
@@ -2595,12 +3084,24 @@ async def execute_unified_completion(
                             tracker.finalize_cancelled(partial_output=False)
                             raise
                         except Exception as e_pin_call:
+                            rot_ns_spec = _try_rotate_dead_pin_location(
+                                active_express_loc, e_pin_call, ctx, target["key_record"], target["label"]
+                            )
+                            if rot_ns_spec is not None:
+                                current_client = rot_ns_spec["client"]
+                                model_to_call = rot_ns_spec["model_to_call"]
+                                active_express_loc = rot_ns_spec["effective_location"]
+                                fallback_model = rot_ns_spec["fallback_model"]
+                                fallback_client_factory = rot_ns_spec["fallback_client_factory"]
+                                _note_target_meta(target, location_override=active_express_loc)
+                                continue
                             if (
-                                _pin_try == 0
+                                not bare_ns_fallback_done
                                 and fallback_model
                                 and model_to_call != fallback_model
                                 and is_location_pin_failure(e_pin_call)
                             ):
+                                bare_ns_fallback_done = True
                                 _, pin_msg = extract_upstream_error(e_pin_call)
                                 print(f"↩️ [上游端点回退] [{target['label']}] 钉定路径 {model_to_call} 失败（{pin_msg[:600]}），"
                                       f"立即退回默认路由 {fallback_model} 重试一次。")
@@ -2645,18 +3146,20 @@ async def execute_unified_completion(
                     _ns_raw_gen_chars = len(_ns_msg0.get("content") or "")
                     usage_info_ns = _record_usage(response_obj_call, visible_chars=_ns_raw_gen_chars)
                     if "usage" in openai_response_content:
-                        openai_response_content["usage"]["prompt_tokens"] = usage_info_ns["prompt_tokens"]
-                        openai_response_content["usage"]["completion_tokens"] = usage_info_ns["completion_tokens"]
-                        openai_response_content["usage"]["total_tokens"] = usage_info_ns["total_tokens"]
-                        if usage_info_ns.get("cached_tokens", 0) > 0:
-                            openai_response_content["usage"]["prompt_tokens_details"] = {
-                                "cached_tokens": usage_info_ns["cached_tokens"]
-                            }
-                        if usage_info_ns["thoughts_tokens"] > 0:
-                            openai_response_content["usage"]["completion_tokens_details"] = {
-                                "reasoning_tokens": usage_info_ns["thoughts_tokens"]
-                            }
-                    _prepend_prefill(openai_response_content, prefill_text)
+                        openai_response_content["usage"] = _build_openai_usage_dict(
+                            usage_info_ns["prompt_tokens"],
+                            usage_info_ns["completion_tokens"],
+                            usage_info_ns["total_tokens"],
+                            cached_tk=usage_info_ns.get("cached_tokens", 0),
+                            thoughts_tk=usage_info_ns["thoughts_tokens"],
+                            initial_prompt_tk=usage_info_ns.get("initial_prompt_tokens", 0),
+                        )
+                    _prepend_prefill(
+                        openai_response_content,
+                        prefill_text,
+                        cache_model=exp_req_obj.model,
+                        allow_text_sig_cache=(not synth_tool_name),
+                    )
                     if app_state.get_setting("debug_outbound", False):
                         print(f"🔎 [Express 响应原始结构] {sampler.dump()}")
                     _ns_fin0 = _ns_ch0.get("finish_reason") or "stop"
@@ -2683,6 +3186,12 @@ async def execute_unified_completion(
                     print(f"✅ [Express] {request_obj.model} | 非流式响应完成")
                     return JSONResponse(content=openai_response_content)
 
+                except _ManualRetryError:
+                    manual_retries += 1
+                    stats.add_retry()
+                    tracker.note_manual_retry(target)
+                    print(f"🔄 [手动重发] 已取消 Express 非流式卡顿任务，保持前端不断连并立即换钥重发（第 {manual_retries} 次）。")
+                    continue
                 except asyncio.CancelledError:
                     tracker.finalize_cancelled(partial_output=False)
                     raise
@@ -2697,12 +3206,14 @@ async def execute_unified_completion(
                 print(f"🚀 [上游请求] 正在使用 [{target['label']}] 调用模型 {request_obj.model}。")
                 cookie_ns_tel: Dict[str, Any] = {}
                 try:
-                    cookie_ns_resp = await cookie_upstream.execute_once(
-                        request_obj, fastapi_request, telemetry=cookie_ns_tel
+                    cookie_ns_resp = await _await_or_abort(
+                        cookie_upstream.execute_once(
+                            request_obj, cookie_req, telemetry=cookie_ns_tel
+                        )
                     )
                     tracker.sync_from_cookie_telemetry(cookie_ns_tel)
                     if getattr(cookie_ns_resp, "status_code", 200) == 499 or cookie_ns_tel.get("cancelled"):
-                        tracker.finalize_cancelled(partial_output=False)
+                        tracker.finalize_cancelled(partial_output=False, by_console=tracker.is_live_aborted())
                     else:
                         tracker.finalize_success(
                             target,
@@ -2720,9 +3231,23 @@ async def execute_unified_completion(
                             out_chars=int(cookie_ns_tel.get("out_chars") or 0),
                         )
                     return cookie_ns_resp
+                except _ManualRetryError:
+                    manual_retries += 1
+                    stats.add_retry()
+                    tracker.note_manual_retry(target)
+                    print(f"🔄 [手动重发] 已取消 Cookie 非流式卡顿任务，保持前端不断连并立即重发（第 {manual_retries} 次）。")
+                    continue
+                except _ConsoleAbortError:
+                    print(f"🛑 [实况中止] 控制台已立即断开 Cookie 非流式请求 {request_obj.model}。")
+                    tracker.sync_from_cookie_telemetry(cookie_ns_tel)
+                    tracker.finalize_cancelled(partial_output=False, by_console=True)
+                    return JSONResponse(
+                        status_code=499,
+                        content=create_openai_error_response(499, "控制台手动中止，请求已取消。", "client_closed_request"),
+                    )
                 except asyncio.CancelledError:
                     tracker.sync_from_cookie_telemetry(cookie_ns_tel)
-                    tracker.finalize_cancelled(partial_output=False)
+                    tracker.finalize_cancelled(partial_output=False, by_console=tracker.is_live_aborted())
                     raise
                 except Exception as e_cookie:
                     tracker.sync_from_cookie_telemetry(cookie_ns_tel)
@@ -2757,7 +3282,11 @@ async def execute_unified_completion(
                     )
                 stats.add_retry()
                 wait_target = _compute_smart_retry_wait(
-                    backoff_sec, target, next_target, err_retry_after
+                    backoff_sec,
+                    target,
+                    next_target,
+                    err_retry_after,
+                    is_retryable_err=is_retryable,
                 )
                 tracker.note_attempt_failure(target, err_code, wait_sec=wait_target)
                 print(
@@ -2766,17 +3295,27 @@ async def execute_unified_completion(
                     f"原因: {err_formatted[:1500]}"
                 )
                 waited = 0.0
+                manual_skip_wait = False
                 while waited < wait_target:
                     step = min(0.5, wait_target - waited)
-                    await asyncio.sleep(step)
+                    sleep_sig = await _sleep_or_abort(step, allow_retry=True)
+                    if sleep_sig == "retry":
+                        manual_skip_wait = True
+                        manual_retries += 1
+                        print(f"🔄 [手动重发] 非流式已跳过剩余退避等待，立即换钥重新发起模型 {request_obj.model}。")
+                        break
+                    aborted_now = (sleep_sig == "abort")
                     waited += step
-                    if await _client_gone():
-                        print(f"ℹ️ [客户端断开] 非流式退避期间客户端已断开，停止重试模型 {request_obj.model}。")
-                        tracker.finalize_cancelled(partial_output=False, by_console=tracker.is_live_aborted())
+                    if aborted_now or await _client_gone():
+                        is_console_ab = aborted_now or tracker.is_live_aborted()
+                        print(f"🛑 [{'实况中止' if is_console_ab else '客户端断开'}] 非流式退避期间收到中止信号，停止重试模型 {request_obj.model}。")
+                        tracker.finalize_cancelled(partial_output=False, by_console=is_console_ab)
                         return JSONResponse(
                             status_code=499,
-                            content=create_openai_error_response(499, "客户端已断开连接，请求已取消。", "client_closed_request"),
+                            content=create_openai_error_response(499, "控制台手动中止，请求已取消。" if is_console_ab else "客户端已断开连接，请求已取消。", "client_closed_request"),
                         )
+                if not manual_skip_wait:
+                    attempt += 1
                 continue
 
             tracker.note_attempt_failure(target, err_code)

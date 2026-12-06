@@ -69,10 +69,12 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
             is_disconnected=AsyncMock(return_value=False),
         )
         self.used = []
+        self.locations = []
         self.outcomes = []
 
-        def build_spec(ctx, record):
+        def build_spec(ctx, record, *, location_override=None):
             self.used.append((record["key"], record["project_id"]))
+            self.locations.append(location_override)
             client = types.SimpleNamespace(aio=types.SimpleNamespace(models=types.SimpleNamespace(
                 generate_content=AsyncMock(side_effect=self.outcomes.pop(0)),
             )))
@@ -108,6 +110,17 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.used, [("local-key-a", "local-project-a"), ("local-key-b", "local-project-b")])
 
+    async def test_开启备用区域后整轮限流才换区(self):
+        self.outcomes = [UpstreamFailure(429), UpstreamFailure(429), lambda **_: object()]
+        with patch.dict(settings, {
+            "express_location": "global",
+            "express_location_fallback_enabled": True,
+            "express_location_fallbacks": ["us-central1"],
+        }):
+            response = await self.complete()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.locations, ["global", "global", "us-central1"])
+
     async def test_失效密钥在当前请求中被隔离(self):
         self.outcomes = [UpstreamFailure(401), UpstreamFailure(503), lambda **_: object()]
         self.assertEqual((await self.complete()).status_code, 200)
@@ -134,6 +147,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
             options = http_options.get_http_options()
         self.assertEqual(options.timeout, 1_800_000)
         self.assertNotIn("timeout", options.async_client_args)
+        self.assertEqual(options.retry_options.attempts, 1)
 
     def test_图片历史恢复真实签名及缓存缺失时的哨兵(self):
         import message_processing as messages
@@ -179,6 +193,22 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(part.thought_signature, signature if role == "assistant" else None)
                     if role == "assistant":
                         optimize.assert_not_called()
+
+    def test_历史文档不附带图片哨兵签名(self):
+        from message_processing import create_gemini_prompt
+        data = b"%PDF-1.4"
+        history = [
+            models.OpenAIMessage(role="assistant", content=[{
+                "type": "file",
+                "file": {"filename": "sample.pdf", "file_data": base64.b64encode(data).decode()},
+            }]),
+            models.OpenAIMessage(role="user", content="概括文档"),
+        ]
+        prompt = create_gemini_prompt(history, model_name="gemini-4-argon")
+        attachment = next(part for item in prompt for part in item.parts if part.inline_data is not None)
+        self.assertEqual(attachment.inline_data.data, data)
+        self.assertEqual(attachment.inline_data.mime_type, "application/pdf")
+        self.assertIsNone(attachment.thought_signature)
 
     def test_抗截断流式与非流式保留代码表格及合法标签(self):
         from synthetic_wrapper import extract_synthetic_content

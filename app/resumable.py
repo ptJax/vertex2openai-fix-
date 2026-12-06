@@ -244,6 +244,8 @@ class ResumableBuffer:
         async with self._cond:
             if self.done:
                 return False
+            if error_type == "cancelled":
+                self.phase = DetachedRequest.MANUAL_STOP_PHASE
             error = {"error": {"message": message, "type": error_type, "code": code}}
             if self.kind == "stream":
                 self._append_frame(frame_with_id(len(self.events), f"data: {json.dumps(error, ensure_ascii=False)}\n\n"))
@@ -487,9 +489,8 @@ class ResumableStore:
             await buf.expire_if_stalled()
             if buf.done:
                 return "finished"
-            buf.phase = DetachedRequest.MANUAL_STOP_PHASE
-            await buf.fail("后台任务已由控制台停止。", 499, "cancelled")
-            return "cancelled"
+            cancelled = await buf.fail("后台任务已由控制台停止。", 499, "cancelled")
+            return "cancelled" if cancelled else "finished"
 
     def register_pump(self, stream_id: str, task: asyncio.Task,
                       expected: Optional[ResumableBuffer] = None) -> None:

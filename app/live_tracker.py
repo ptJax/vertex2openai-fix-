@@ -8,11 +8,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import secrets
 import threading
 import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+
+
+MAX_MANUAL_RETRIES = 20
 
 
 class _LiveRequest:
@@ -35,7 +39,12 @@ class _LiveRequest:
         "retries",
         "note",
         "aborted",
+        "abort_pending",
         "cancel_callback",
+        "abort_signals",
+        "retry_seq",
+        "retry_pending",
+        "retry_callbacks",
     )
 
     def __init__(
@@ -65,7 +74,25 @@ class _LiveRequest:
         self.retries = 0
         self.note = ""
         self.aborted = threading.Event()
+        self.abort_pending = False
         self.cancel_callback: Optional[Callable[[], Awaitable[str]]] = None
+        self.abort_signals: List[Tuple[Optional[asyncio.AbstractEventLoop], Callable[[], Any]]] = []
+        self.retry_seq: int = 0
+        self.retry_pending = False
+        self.retry_callbacks: List[Tuple[Optional[asyncio.AbstractEventLoop], Callable[[], Any]]] = []
+
+    def retry_error(self) -> str:
+        if self.abort_pending or self.aborted.is_set():
+            return "该请求正在中止，无法重发"
+        if self.chars > 0:
+            return "该请求已开始输出正文或工具调用，无法重发"
+        if self.retry_pending:
+            return "上一条重发指令尚在处理"
+        if self.retry_seq >= MAX_MANUAL_RETRIES:
+            return "手动重发次数已达上限"
+        if not self.retry_callbacks:
+            return "该请求当前无法重发"
+        return ""
 
     def to_public_dict(self) -> Dict[str, Any]:
         now_m = time.monotonic()
@@ -104,6 +131,8 @@ class _LiveRequest:
             "retries": self.retries,
             "note": self.note,
             "aborted": self.aborted.is_set(),
+            "can_retry": not self.retry_error(),
+            "manual_retries": self.retry_seq,
             "started_at": self.started_wall,
             "finished": False,
             "status": "running",
@@ -117,12 +146,14 @@ class LiveRequestTracker:
     """线程安全的在途请求实况注册表（支持结束后停留 30s，遇新请求立刻切换）。"""
 
     LINGER_SECONDS: float = 30.0
+    CANCEL_LINGER_SECONDS: float = 5.0
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._active: Dict[str, _LiveRequest] = {}
         self._last_finished: Optional[Dict[str, Any]] = None
         self._last_finished_mono: float = 0.0
+        self._last_finished_linger: float = self.LINGER_SECONDS
 
     def start(
         self,
@@ -212,9 +243,18 @@ class LiveRequestTracker:
                         item.body_start_mono = now_m
 
     def register_cancel_callback(
+        self, req_id: str, callback: Callable[[], Awaitable[str]]
+    ) -> None:
+        with self._lock:
+            item = self._active.get(req_id)
+            if item is not None:
+                item.cancel_callback = callback
+
+    def register_abort_signal(
         self,
         req_id: str,
-        callback: Callable[[], Awaitable[str]],
+        callback: Callable[[], Any],
+        loop: Optional[asyncio.AbstractEventLoop] = None,
     ) -> None:
         if not req_id:
             return
@@ -222,7 +262,17 @@ class LiveRequestTracker:
             item = self._active.get(req_id)
             if item is None:
                 return
-            item.cancel_callback = callback
+            if item.aborted.is_set():
+                # 已处于中止态，立即触发
+                try:
+                    if loop is not None and not loop.is_closed():
+                        loop.call_soon_threadsafe(callback)
+                    else:
+                        callback()
+                except Exception:
+                    pass
+                return
+            item.abort_signals.append((loop, callback))
 
     def is_aborted(self, req_id: str) -> bool:
         if not req_id:
@@ -231,18 +281,92 @@ class LiveRequestTracker:
             item = self._active.get(req_id)
             return bool(item and item.aborted.is_set())
 
-    async def abort(self, req_id: str) -> bool:
+    def register_retry_callback(
+        self,
+        req_id: str,
+        callback: Callable[[], Any],
+        loop: Optional[asyncio.AbstractEventLoop] = None,
+    ) -> None:
+        if not req_id:
+            return
         with self._lock:
             item = self._active.get(req_id)
             if item is None:
-                return False
-            callback = item.cancel_callback
-        # 续传任务先写入取消终态，避免泵将提前结束的迭代当作正常完成。
-        if callback is not None and await callback() != "cancelled":
-            return False
+                return
+            item.retry_callbacks.append((loop, callback))
+
+    def take_retry(self, req_id: str) -> bool:
         with self._lock:
-            item.aborted.set()
-            item.note = "已收到控制台手动中止信号"
+            item = self._active.get(req_id)
+            if item is None or not item.retry_pending:
+                return False
+            item.retry_pending = False
+            return True
+
+    def retry(self, req_id: str) -> Tuple[int, str]:
+        with self._lock:
+            item = self._active.get(req_id)
+            if item is None:
+                return 404, "该请求已完成或不存在"
+            error = item.retry_error()
+            if error:
+                return 409, error
+            item.retry_seq += 1
+            item.retry_pending = True
+            item.retries += 1
+            item.phase = "connecting"
+            item.connect_done_mono = None
+            item.think_start_mono = None
+            item.thought_chars = 0
+            item.note = f"手动重发第 {item.retry_seq} 次"
+            seq = item.retry_seq
+            model_name = item.model
+            callbacks = list(item.retry_callbacks)
+
+        for loop, cb in callbacks:
+            try:
+                if loop is not None and not loop.is_closed():
+                    loop.call_soon_threadsafe(cb)
+                else:
+                    cb()
+            except Exception:
+                pass
+        print(f"🔄 [手动重发] 控制台已触发手动重发 #{req_id}（模型={model_name}，第 {seq} 次），保持前端不断连并立即换钥重发。")
+        return 200, "ok"
+
+    async def abort(self, req_id: str) -> bool:
+        with self._lock:
+            item = self._active.get(req_id)
+            if item is None or item.abort_pending or item.aborted.is_set():
+                return False
+            item.abort_pending = True
+            cancel = item.cancel_callback
+
+        # 缓冲先写入指定轮次的 499 终态，再发通知，避免读端将提前退出当作完成。
+        cancelled = False
+        try:
+            cancelled = cancel is None or await cancel() == "cancelled"
+        finally:
+            with self._lock:
+                item.abort_pending = False
+                if cancelled:
+                    item.aborted.set()
+                    item.note = "已收到控制台手动中止信号"
+                    callbacks = list(item.abort_signals)
+                    item.abort_signals.clear()
+                    item.retry_callbacks.clear()
+                    item.retry_pending = False
+        if not cancelled:
+            return False
+
+        for loop, cb in callbacks:
+            try:
+                if loop is not None and not loop.is_closed():
+                    loop.call_soon_threadsafe(cb)
+                else:
+                    cb()
+            except Exception:
+                pass
         print(f"🛑 [实况中止] 控制台已下发中止信号，正在取消在途请求 #{req_id}（模型={item.model}）。")
         return True
 
@@ -267,6 +391,7 @@ class LiveRequestTracker:
                 return
             snap = item.to_public_dict()
             snap["finished"] = True
+            snap["can_retry"] = False
             snap["status"] = status or "ok"
             snap["phase"] = "done" if snap["status"] in ("ok", "trunc") else snap["status"]
             if finish_reason:
@@ -285,6 +410,9 @@ class LiveRequestTracker:
                 snap["note"] = str(note)
             self._last_finished = snap
             self._last_finished_mono = time.monotonic()
+            self._last_finished_linger = (
+                self.CANCEL_LINGER_SECONDS if snap["status"] == "cancelled" else self.LINGER_SECONDS
+            )
 
     def clear_linger(self) -> None:
         with self._lock:
@@ -297,10 +425,11 @@ class LiveRequestTracker:
                 items = sorted(self._active.values(), key=lambda x: x.started_wall, reverse=True)
                 return [it.to_public_dict() for it in items]
             if self._last_finished is not None:
-                rem = self.LINGER_SECONDS - (time.monotonic() - self._last_finished_mono)
+                linger_s = self._last_finished_linger or self.LINGER_SECONDS
+                rem = linger_s - (time.monotonic() - self._last_finished_mono)
                 if rem > 0.0:
                     entry = dict(self._last_finished)
-                    entry["linger_remain"] = max(1, min(int(self.LINGER_SECONDS), math.ceil(rem)))
+                    entry["linger_remain"] = max(1, min(int(linger_s), math.ceil(rem)))
                     return [entry]
                 self._last_finished = None
                 self._last_finished_mono = 0.0

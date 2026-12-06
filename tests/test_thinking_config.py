@@ -10,11 +10,13 @@ import unittest
 
 SCRIPT = r'''
 import sys
+from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 import model_capabilities as mc
 from models import OpenAIRequest
 from runtime_state import app_state
 from upstreams.express_sdk import _normalize_model_name, _build_thinking_config as express_thinking
+from upstreams import express_sdk
 from upstreams.cookie_proxy import _build_thinking_config as cookie_thinking
 
 def request(model, **extra):
@@ -72,6 +74,26 @@ for model, effective_level in (('gemini-4-hydrogen', 'XHIGH'), ('gemini-4-argon'
         assert cookie_thinking(model, request(name))['thinkingLevel'] == effective_level
 assert mc.clamp_max_output_tokens('gemini-4-carbon', 65536, is_real_stream=False) == 32768
 assert mc.clamp_max_output_tokens('gemini-4-hydrogen', 65536, is_real_stream=False) == 65536
+assert mc.clamp_max_output_tokens('gemini-4-carbon', 65536, is_real_stream=False, sdk_auto_continuation=True) == 65536
+assert mc.clamp_max_output_tokens('gemini-4-carbon', 2_000_000, is_real_stream=True) == 1_048_576
+
+def priority_header(location):
+    ctx = {'base_model_name': 'gemini-4-hydrogen',
+           'inj_settings': app_state.get_effective_settings('gemini-4-hydrogen')}
+    key = {'key': 'local-priority-key', 'project_id': 'local-project'}
+    with patch.object(express_sdk, 'create_express_genai_client') as make_client, \
+         patch.object(express_sdk, '_log_resolved_endpoint'):
+        express_sdk.ExpressSDKUpstream().build_key_call_spec(ctx, key, location_override=location)
+    headers = make_client.call_args.kwargs['http_options'].headers or {}
+    return headers.get('X-Vertex-AI-LLM-Shared-Request-Type')
+
+assert app_state.get_settings()['express_priority_paygo_enabled'] is False
+assert priority_header('global') is None
+app_state.update_settings({'express_priority_paygo_enabled': 'false'})
+assert priority_header('global') is None
+app_state.update_settings({'express_priority_paygo_enabled': True})
+assert priority_header('global') == 'priority'
+assert priority_header('us-central1') is None
 print('双通道自动/压制/控制台思考档位、后缀组合及覆盖设置继承检查通过。')
 '''
 
