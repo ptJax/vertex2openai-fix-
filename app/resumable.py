@@ -347,7 +347,10 @@ class ResumableBuffer:
                 if remain <= 0:
                     break
                 try:
-                    await asyncio.wait_for(self._cond.wait(), timeout=remain)
+                    # 获取锁、等待和取消时重新持锁都在同一任务内完成。
+                    # 子任务等待会让断线取消与其他读者的持锁区交错。
+                    async with asyncio.timeout(remain):
+                        await self._cond.wait()
                 except asyncio.TimeoutError:
                     pass
         await self.expire_if_stalled()
@@ -362,7 +365,8 @@ class ResumableBuffer:
                 async with self._cond:
                     if len(self.events) <= i and not self.done:
                         try:
-                            await asyncio.wait_for(self._cond.wait(), self.remaining_timeout())
+                            async with asyncio.timeout(self.remaining_timeout()):
+                                await self._cond.wait()
                         except asyncio.TimeoutError:
                             pass
                         continue

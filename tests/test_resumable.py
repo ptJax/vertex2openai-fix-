@@ -142,6 +142,34 @@ class ResumableTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(buf.status, "error")
         await iterator.aclose()
 
+    async def test_取消轮询读者时不释放另一个读者的条件锁(self):
+        buf, _ = await self.store.create_if_absent("cancel-concurrent-reader")
+        waiters = asyncio.Queue()
+        original_wait = buf._cond.wait
+
+        async def observe_wait():
+            waiters.put_nowait(asyncio.current_task())
+            return await original_wait()
+
+        with patch.object(buf._cond, "wait", observe_wait):
+            poll = asyncio.create_task(buf.wait_for(0, 3))
+            self.tasks.append(poll)
+            poll_waiter = await asyncio.wait_for(waiters.get(), 1)
+
+            iterator = buf.iter_from()
+            follow = asyncio.create_task(anext(iterator))
+            self.tasks.append(follow)
+            follow_waiter = await asyncio.wait_for(waiters.get(), 1)
+            self.assertIs(poll_waiter, poll)
+            self.assertIs(follow_waiter, follow)
+
+            poll.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await poll
+            await buf.append(r.DONE_FRAME)
+            self.assertEqual(await asyncio.wait_for(follow, 1), (0, r.DONE_FRAME))
+            await iterator.aclose()
+
     async def test_字节软上限优先回收已交付回复(self):
         pending, _ = await self.store.create_if_absent("pending", kind="json")
         delivered, _ = await self.store.create_if_absent("delivered", kind="json")
