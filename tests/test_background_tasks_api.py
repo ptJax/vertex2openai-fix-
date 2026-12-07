@@ -62,9 +62,20 @@ with patch.object(model_loader, 'refresh_models_config_cache', AsyncMock(return_
         assert '调用记录' in html and 'logsSubTerminal' in parser.ids
         assert 'prefill_cot_guard' in parser.ids
         assert 'express_priority_paygo_enabled' in parser.ids
+        timeout_key = 'resumable_upstream_timeout_seconds'
+        assert timeout_key in parser.ids
         assert client.get('/static/app.js').status_code == 200
         assert '首包产出前若前端主动停止' not in html
         first, second = client.portal.call(seed)
+        original = client.portal.call(resumable_store.get, first['id'])
+        original_deadline = original._deadline
+        assert client.get('/api/settings').json()[timeout_key] == original._timeout_seconds == 750
+        updated = client.post('/api/settings', json={timeout_key: 1200.5})
+        assert updated.status_code == 200 and updated.json()[timeout_key] == 1200.5
+        for invalid in (0, -1, '', 'Infinity', 'NaN', True, None, {}):
+            assert client.post('/api/settings', json={timeout_key: invalid}).status_code == 422
+        assert client.get('/api/settings').json()[timeout_key] == 1200.5
+        assert original._deadline == original_deadline and original._timeout_seconds == 750
         async def add_private_error():
             buf = await resumable_store.get(first['id'])
             buf.error = '不应出现在任务列表的异常正文或凭据'
@@ -86,6 +97,7 @@ with patch.object(model_loader, 'refresh_models_config_cache', AsyncMock(return_
         assert tasks[second['id']]['status'] == 'running'
         replacement, created = client.portal.call(resumable_store.create_if_absent, first['id'])
         assert created and replacement.attempt_id != first['attempt_id']
+        assert replacement._timeout_seconds == 1200.5
         stale = client.post('/api/tasks/fixture-one/cancel', json={'attempt_id': first['attempt_id']})
         assert stale.status_code == 409 and replacement.status == 'running'
 
@@ -207,7 +219,8 @@ class BackgroundTasksApiTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory(prefix="vertex2openai-task-api-") as temp:
             env = dict(os.environ, PYTHONUTF8="1", STATE_DIR=temp, API_KEY="local-task-test-key",
-                       VERTEX_EXPRESS_API_KEY="", GOOGLE_COOKIE="", GOOGLE_PROJECT_ID="", PROXY_URL="")
+                       VERTEX_EXPRESS_API_KEY="", GOOGLE_COOKIE="", GOOGLE_PROJECT_ID="", PROXY_URL="",
+                       RESUMABLE_UPSTREAM_TIMEOUT_SECONDS="750")
             result = subprocess.run([sys.executable, "-c", SCRIPT, str(root / "app")],
                                     cwd=temp, env=env, capture_output=True, encoding="utf-8", timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -57,15 +57,19 @@ class ResumableTimeoutError(TimeoutError):
     """后台生成超过整轮时限。"""
 
 
+def parse_upstream_timeout_seconds(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
 def upstream_timeout_seconds() -> float:
     """无效配置使用安全默认值，避免无限等待。"""
-    try:
-        value = float(_setting("resumable_upstream_timeout_seconds"))
-        if math.isfinite(value) and value > 0:
-            return value
-    except (TypeError, ValueError):
-        pass
-    return 900.0
+    return parse_upstream_timeout_seconds(_setting("resumable_upstream_timeout_seconds")) or 900.0
 
 
 def _setting(key: str) -> Any:

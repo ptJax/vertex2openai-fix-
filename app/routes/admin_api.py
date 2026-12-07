@@ -28,7 +28,7 @@ from logger import call_recorder, rt_logger, stats
 from metrics_store import key_fingerprint, metrics_store
 from model_loader import get_express_models, get_model_categories
 from models import OpenAIMessage, OpenAIRequest
-from resumable import is_enabled, resumable_store
+from resumable import is_enabled, parse_upstream_timeout_seconds, resumable_store, upstream_timeout_seconds
 from runtime_state import app_state
 from synthetic_wrapper import create_sandbox_spec, supports_stream_fc_args
 from upstreams.express_sdk import _normalize_model_name
@@ -322,7 +322,9 @@ async def set_settings_mode(setting: ModeSetting, _auth: bool = Depends(require_
 
 @router.get("/api/settings")
 async def get_settings_api(_auth: bool = Depends(require_auth)):
-    return JSONResponse(content=app_state.get_settings())
+    settings = app_state.get_settings()
+    settings["resumable_upstream_timeout_seconds"] = upstream_timeout_seconds()
+    return JSONResponse(content=settings)
 
 
 @router.post("/api/settings")
@@ -333,7 +335,14 @@ async def update_settings_api(request: Request, _auth: bool = Depends(require_au
         patch = {}
     if not isinstance(patch, dict):
         return JSONResponse(status_code=400, content={"error": "请求体必须是 JSON 对象。"})
+    timeout_key = "resumable_upstream_timeout_seconds"
+    if timeout_key in patch:
+        timeout = parse_upstream_timeout_seconds(patch[timeout_key])
+        if timeout is None:
+            raise HTTPException(status_code=422, detail="后台生成总时限必须是大于 0 的有限秒数。")
+        patch[timeout_key] = timeout
     updated = app_state.update_settings(patch)
+    updated[timeout_key] = upstream_timeout_seconds()
     return JSONResponse(content=updated)
 
 

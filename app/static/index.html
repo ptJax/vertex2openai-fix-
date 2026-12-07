@@ -1237,7 +1237,12 @@
                     </div>
                     <div id="h_rsm" class="help-drawer">
                       将上游回复写入带序号的内存缓冲区。客户端断开后后台继续接收，重连时可用 <code translate="no">Last-Event-ID</code> 或 <code translate="no">?resume_from=</code> 续传。可在「后台任务」停止指定轮次。
-                      <div><span class="help-code" translate="no">resumable_enabled / resumable_ttl_seconds / resumable_max_streams</span></div>
+                      后台生成总时限涵盖建流、接收和重试，保存后对新任务生效。
+                      <div><span class="help-code" translate="no">resumable_enabled / resumable_upstream_timeout_seconds / resumable_ttl_seconds / resumable_max_streams</span></div>
+                    </div>
+                    <div class="setting-row sub-indent">
+                      <label for="resumable_upstream_timeout_seconds">└ 后台生成总时限（秒）</label>
+                      <input id="resumable_upstream_timeout_seconds" type="number" inputmode="decimal" step="any" class="field-input inp-sm num" oninput="onParamChange()" />
                     </div>
                     <div class="setting-row sub-indent">
                       <label for="resumable_ttl_seconds">└ 续传缓冲保留时长（秒）</label>

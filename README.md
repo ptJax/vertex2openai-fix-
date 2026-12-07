@@ -84,7 +84,7 @@ docker compose up -d
 | `API_KEY` | 是 | `123456` | 保护本代理的 Bearer Token，同时也是**控制台登录密码**。 |
 | `VERTEX_EXPRESS_API_KEY` | 否 | 空 | 初始导入的 Express API Key（多个用逗号分隔，仅首次启动导入一次，后续以控制台保存列表为准）。 |
 | `STATE_DIR` | 否 | `.` | `web_state.json` 存放目录，Docker 部署务必挂载持久化卷。 |
-| `RESUMABLE_UPSTREAM_TIMEOUT_SECONDS` | 否 | `900` | 启用续传时每轮生成的总时限，覆盖建流、读取与重试；重连不重新计时。 |
+| `RESUMABLE_UPSTREAM_TIMEOUT_SECONDS` | 否 | `900` | 启用续传时每轮生成的总时限，覆盖建流、读取与重试。控制台「模型参数 → 全局基础设施」保存的值优先，对新建任务生效。 |
 | `PROXY_URL` | 否 | 空 | 上游请求使用的 HTTP / HTTPS / SOCKS 代理地址。 |
 | `SSL_CERT_FILE` | 否 | 空 | 自定义 SSL 证书路径。 |
 | `MODELS_CONFIG_URL` | 否 | 仓库 `vertexModels.json` | 自定义远程模型列表 JSON 地址。 |

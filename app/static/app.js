@@ -46,14 +46,14 @@
     "retry_max", "retry_backoff_seconds", "cross_channel_fallback",
     "img_compress_enabled", "img_compress_max_dim", "img_compress_max_mb", "img_compress_quality",
     "fake_streaming", "fake_streaming_interval",
-    "resumable_enabled", "resumable_ttl_seconds", "resumable_max_streams",
+    "resumable_enabled", "resumable_upstream_timeout_seconds", "resumable_ttl_seconds", "resumable_max_streams",
     "roundrobin", "safety_score", "debug_outbound"
   ];
 
   const GLOBAL_NUM_KEYS = new Set([
     "retry_max", "retry_backoff_seconds",
     "img_compress_max_dim", "img_compress_max_mb", "img_compress_quality",
-    "fake_streaming_interval", "resumable_ttl_seconds", "resumable_max_streams"
+    "fake_streaming_interval", "resumable_upstream_timeout_seconds", "resumable_ttl_seconds", "resumable_max_streams"
   ]);
 
   const DATE_FMT = new Intl.DateTimeFormat("zh-CN", {
@@ -2286,6 +2286,16 @@
     const mode = targetMode || "all";
     const modelPatch = collectModelPatch();
     const infraPatch = collectGlobalInfraPatch();
+    const timeoutKey = "resumable_upstream_timeout_seconds";
+    const timeoutInput = getElVal(timeoutKey);
+    if (mode !== "model" && normVal(timeoutKey, timeoutInput) !== normVal(timeoutKey, GLOBAL_SETTINGS[timeoutKey])) {
+      const seconds = Number(timeoutInput);
+      if (!Number.isFinite(seconds) || seconds <= 0) {
+        showToast("后台生成总时限必须是大于 0 的秒数。", { type: "error" });
+        return false;
+      }
+      infraPatch[timeoutKey] = seconds;
+    }
     const mDirty = countModelDirty();
     const gDirty = countGlobalDirty();
     try {
