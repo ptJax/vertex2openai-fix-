@@ -189,7 +189,6 @@ class ResumableBuffer:
         self.payload: Optional[dict] = None   # 非流式：完整 JSON 响应体
         self.status_code: int = 200
         self.fully_delivered = False          # 是否已有读者完整读到终止帧
-        self.delivered_at: Optional[float] = None
         self.has_model_output = False
         self.saw_midstream_error = False
         self.byte_size = 0
@@ -387,8 +386,6 @@ class ResumableBuffer:
         """读者已把终止帧交付出去：下一次同指纹请求应视为新生成，而不是重放。"""
         self.fully_delivered = True
         self.last_access = time.time()
-        if self.delivered_at is None:
-            self.delivered_at = self.last_access
 
     def meta(self) -> dict:
         return {
@@ -556,12 +553,10 @@ class ResumableStore:
                 buf.log_wait_if_due()
                 if buf.readers > 0:
                     continue
+                # 取回次数不改变保留期限，成功回复统一从生成完成时起算。
                 ref = buf.finished_at or buf.last_access
                 if buf.status == "error" and not buf.saw_midstream_error:
                     retention = 5.0
-                elif buf.delivered_at is not None:
-                    ref = buf.delivered_at
-                    retention = min(ttl, 60.0)
                 else:
                     retention = ttl
                 if buf.done and (now - ref) > retention:

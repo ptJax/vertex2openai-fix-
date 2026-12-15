@@ -289,6 +289,21 @@ class ResumableTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(created)
         self.assertIsNot(replacement, good)
 
+    async def test_完整取回后仍可重复读取且保留期限从完成时起算(self):
+        buf, _ = await self.store.create_if_absent("replay")
+        await buf.append('data: {"choices":[{"delta":{"content":"正文"}}]}\n\n', is_model_output=True)
+        await buf.append(r.DONE_FRAME)
+        await buf.finish()
+        with patch.object(r.time, "time", return_value=buf.finished_at + 120):
+            first = await collect(buf)
+            self.assertTrue(buf.fully_delivered)
+        with patch.object(r.time, "time", return_value=buf.finished_at + 1799):
+            self.assertEqual(await self.store.sweep(), 0)
+            self.assertEqual(await collect(await self.store.get("replay")), first)
+        with patch.object(r.time, "time", return_value=buf.finished_at + 1801), patch("builtins.print"):
+            self.assertEqual(await self.store.sweep(), 1)
+            self.assertIsNone(await self.store.get("replay"))
+
     async def test_保活与角色空帧不计为有效产出且不污染序号(self):
         buf, _ = await self.store.create_if_absent("heartbeat")
 
